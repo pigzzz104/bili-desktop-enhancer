@@ -2,14 +2,24 @@
 
 哔哩哔哩 Electron 客户端远程调试增强插件。零第三方依赖，不修改原版客户端，支持 macOS 与 Windows。
 
-## 环境要求
-
-- Node.js `>= 22`
-- 哔哩哔哩桌面客户端（macOS / Windows）
-
 ## 快速开始
 
-### 启动客户端并注入
+### 方式一：直接下载可执行文件（推荐，无需 Node 环境）
+
+前往 [Releases](https://github.com/pigzzz104/bili-desktop-enhancer/releases) 下载对应平台单文件：
+
+- **macOS (Apple Silicon)**：`bili-enhancer-macos-arm64`
+- **macOS (Intel)**：`bili-enhancer-macos-amd64`
+- **Windows (x64)**：`bili-enhancer-windows-amd64.exe`（静默无黑框，双击即用）
+
+macOS 首次运行前解除隔离并授权：
+```bash
+chmod +x bili-enhancer-macos-arm64
+xattr -cr bili-enhancer-macos-arm64
+./bili-enhancer-macos-arm64
+```
+
+### 方式二：Node.js 源码运行（需 Node >= 22）
 
 ```bash
 git clone https://github.com/pigzzz104/bili-desktop-enhancer.git
@@ -17,7 +27,6 @@ cd bili-desktop-enhancer
 node launcher.mjs --restart
 ```
 
-- macOS 也可双击 `start-bilibili.command`；Windows 也可双击 `start-bilibili-silent.vbs`（无黑框）或 `start-bilibili.bat`。
 - 如需日常从桌面或聚焦搜索直接启动：在插件 **「设置 -> 独立启动器」** 中一键创建外挂启动器（macOS 为 `~/Applications/哔哩哔哩 (增强).app`，Windows 为桌面快捷方式），原版客户端零改动。
 
 ### 打开插件面板
