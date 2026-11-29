@@ -4,20 +4,17 @@
 
 ## 快速开始
 
-### 方式一：直接下载可执行文件（推荐，无需 Node 环境）
+### 方式一：直接下载安装包（推荐，无需 Node 环境）
 
-前往 [Releases](https://github.com/pigzzz104/bili-desktop-enhancer/releases) 下载对应平台单文件：
+前往 [Releases](https://github.com/pigzzz104/bili-desktop-enhancer/releases) 下载：
 
-- **macOS (Apple Silicon)**：`bili-enhancer-macos-arm64`
-- **macOS (Intel)**：`bili-enhancer-macos-amd64`
-- **Windows (x64)**：`bili-enhancer-windows-amd64.exe`（静默无黑框，双击即用）
+- **macOS（Apple Silicon & Intel 通用）**：`Bili-Enhancer-macos-universal.dmg`（打开后将 `哔哩哔哩 (增强).app` 拖入 `Applications`，直接双击启动）
+- **Windows (x64)**：`Bili-Enhancer-windows-amd64.exe`（静默无黑框，双击即用）
 
-macOS 首次运行前解除隔离并授权：
-```bash
-chmod +x bili-enhancer-macos-arm64
-xattr -cr bili-enhancer-macos-arm64
-./bili-enhancer-macos-arm64
-```
+> macOS 首次打开若提示「无法验证开发者」或「已损坏」，在终端执行一次：
+> ```bash
+> xattr -cr "/Applications/哔哩哔哩 (增强).app"
+> ```
 
 ### 方式二：Node.js 源码运行（需 Node >= 22）
 
