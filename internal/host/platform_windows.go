@@ -22,31 +22,67 @@ const (
 	keyWOW6432Key                  = 0x0200
 	processTerminate               = 0x0001
 	processQueryLimitedInformation = 0x1000
+	errorMoreData                  = 234
 	errorNoMoreItems               = 259
 	errorAlreadyExists             = 183
+	driveFixed                     = 3
 	mbOK                           = 0x00000000
 	mbIconError                    = 0x00000010
 	mbSystemModal                  = 0x00001000
 	wmClose                        = 0x0010
+	ofnFileMustExist               = 0x00001000
+	ofnPathMustExist               = 0x00000800
+	ofnNoChangeDir                 = 0x00000008
 )
 
 var (
-	modKernel32                     = syscall.NewLazyDLL("kernel32.dll")
-	modAdvapi32                     = syscall.NewLazyDLL("advapi32.dll")
-	modUser32                       = syscall.NewLazyDLL("user32.dll")
-	procGetConsoleWindow            = modKernel32.NewProc("GetConsoleWindow")
-	procCreateMutexW                = modKernel32.NewProc("CreateMutexW")
-	procQueryFullProcessImageNameW  = modKernel32.NewProc("QueryFullProcessImageNameW")
-	procExpandEnvironmentStringsW   = modKernel32.NewProc("ExpandEnvironmentStringsW")
-	procRegEnumKeyExW               = modAdvapi32.NewProc("RegEnumKeyExW")
-	procMessageBoxW                 = modUser32.NewProc("MessageBoxW")
-	procEnumWindows                 = modUser32.NewProc("EnumWindows")
-	procGetWindowThreadProcessId    = modUser32.NewProc("GetWindowThreadProcessId")
-	procPostMessageW                = modUser32.NewProc("PostMessageW")
-	procIsWindowVisible             = modUser32.NewProc("IsWindowVisible")
-	procSetForegroundWindow         = modUser32.NewProc("SetForegroundWindow")
-	procShowWindow                  = modUser32.NewProc("ShowWindow")
+	modKernel32                    = syscall.NewLazyDLL("kernel32.dll")
+	modAdvapi32                    = syscall.NewLazyDLL("advapi32.dll")
+	modUser32                      = syscall.NewLazyDLL("user32.dll")
+	modComdlg32                    = syscall.NewLazyDLL("comdlg32.dll")
+	procGetConsoleWindow           = modKernel32.NewProc("GetConsoleWindow")
+	procCreateMutexW               = modKernel32.NewProc("CreateMutexW")
+	procQueryFullProcessImageNameW = modKernel32.NewProc("QueryFullProcessImageNameW")
+	procExpandEnvironmentStringsW  = modKernel32.NewProc("ExpandEnvironmentStringsW")
+	procGetLogicalDrives           = modKernel32.NewProc("GetLogicalDrives")
+	procGetDriveTypeW              = modKernel32.NewProc("GetDriveTypeW")
+	procRegEnumKeyExW              = modAdvapi32.NewProc("RegEnumKeyExW")
+	procRegEnumValueW              = modAdvapi32.NewProc("RegEnumValueW")
+	procMessageBoxW                = modUser32.NewProc("MessageBoxW")
+	procEnumWindows                = modUser32.NewProc("EnumWindows")
+	procGetWindowThreadProcessId   = modUser32.NewProc("GetWindowThreadProcessId")
+	procPostMessageW               = modUser32.NewProc("PostMessageW")
+	procIsWindowVisible            = modUser32.NewProc("IsWindowVisible")
+	procSetForegroundWindow        = modUser32.NewProc("SetForegroundWindow")
+	procShowWindow                 = modUser32.NewProc("ShowWindow")
+	procGetOpenFileNameW           = modComdlg32.NewProc("GetOpenFileNameW")
 )
+
+type openFileNameW struct {
+	lStructSize       uint32
+	hwndOwner         uintptr
+	hInstance         uintptr
+	lpstrFilter       *uint16
+	lpstrCustomFilter *uint16
+	nMaxCustFilter    uint32
+	nFilterIndex      uint32
+	lpstrFile         *uint16
+	nMaxFile          uint32
+	lpstrFileTitle    *uint16
+	nMaxFileTitle     uint32
+	lpstrInitialDir   *uint16
+	lpstrTitle        *uint16
+	flags             uint32
+	nFileOffset       uint16
+	nFileExtension    uint16
+	lpstrDefExt       *uint16
+	lCustData         uintptr
+	lpfnHook          uintptr
+	lpTemplateName    *uint16
+	pvReserved        unsafe.Pointer
+	dwReserved        uint32
+	flagsEx           uint32
+}
 
 var windowsBiliExeNames = []string{
 	"哔哩哔哩.exe",
@@ -89,6 +125,38 @@ func ShowErrorDialog(title, message string) {
 		uintptr(unsafe.Pointer(tPtr)),
 		uintptr(mbOK|mbIconError|mbSystemModal),
 	)
+}
+
+// PromptForBiliBinary opens a native Windows file picker so GUI users can locate 哔哩哔哩.exe once.
+func PromptForBiliBinary() string {
+	if HasConsole() {
+		return ""
+	}
+	titlePtr, err := syscall.UTF16PtrFromString("未自动检测到哔哩哔哩客户端，请选择 哔哩哔哩.exe")
+	if err != nil {
+		return ""
+	}
+	filterUTF16 := utf16.Encode([]rune("哔哩哔哩客户端 (*.exe)\x00*.exe\x00所有文件 (*.*)\x00*.*\x00\x00"))
+	fileBuf := make([]uint16, 1024)
+
+	ofn := openFileNameW{
+		lStructSize:  uint32(unsafe.Sizeof(openFileNameW{})),
+		lpstrFilter:  &filterUTF16[0],
+		nFilterIndex: 1,
+		lpstrFile:    &fileBuf[0],
+		nMaxFile:     uint32(len(fileBuf)),
+		lpstrTitle:   titlePtr,
+		flags:        ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir,
+	}
+	r1, _, _ := procGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
+	if r1 == 0 {
+		return ""
+	}
+	chosen := strings.TrimSpace(syscall.UTF16ToString(fileBuf))
+	if chosen == "" || !fileExists(chosen) {
+		return ""
+	}
+	return chosen
 }
 
 // AcquireSingleInstance creates a per-port named mutex to avoid duplicate host daemons.
@@ -242,6 +310,29 @@ func expandWindowsEnv(s string) string {
 	return syscall.UTF16ToString(buf)
 }
 
+func fixedDriveRoots() []string {
+	mask, _, _ := procGetLogicalDrives.Call()
+	if mask == 0 {
+		return []string{`C:\`, `D:\`}
+	}
+	var roots []string
+	for i := 0; i < 26; i++ {
+		if (mask & (1 << uint(i))) == 0 {
+			continue
+		}
+		root := fmt.Sprintf(`%c:\`, 'A'+i)
+		p, err := syscall.UTF16PtrFromString(root)
+		if err != nil {
+			continue
+		}
+		dt, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(p)))
+		if dt == driveFixed {
+			roots = append(roots, root)
+		}
+	}
+	return roots
+}
+
 func regReadString(root syscall.Handle, subKey, valueName string, access uint32) (string, bool) {
 	subPtr, err := syscall.UTF16PtrFromString(subKey)
 	if err != nil {
@@ -285,7 +376,7 @@ func regReadStringFromHandle(h syscall.Handle, valueName string) (string, bool) 
 
 func regEnumSubKeys(h syscall.Handle) []string {
 	var keys []string
-	buf := make([]uint16, 256)
+	buf := make([]uint16, 512)
 	for idx := uint32(0); ; idx++ {
 		nameLen := uint32(len(buf))
 		r1, _, _ := procRegEnumKeyExW.Call(
@@ -298,12 +389,62 @@ func regEnumSubKeys(h syscall.Handle) []string {
 		if r1 == errorNoMoreItems {
 			break
 		}
+		if r1 == errorMoreData {
+			buf = make([]uint16, len(buf)*2)
+			nameLen = uint32(len(buf))
+			r1, _, _ = procRegEnumKeyExW.Call(
+				uintptr(h),
+				uintptr(idx),
+				uintptr(unsafe.Pointer(&buf[0])),
+				uintptr(unsafe.Pointer(&nameLen)),
+				0, 0, 0, 0,
+			)
+		}
 		if r1 != 0 {
-			break
+			continue
 		}
 		keys = append(keys, syscall.UTF16ToString(buf[:nameLen]))
 	}
 	return keys
+}
+
+func searchMuiCache() string {
+	subPtr, err := syscall.UTF16PtrFromString(`Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache`)
+	if err != nil {
+		return ""
+	}
+	var h syscall.Handle
+	if err := syscall.RegOpenKeyEx(syscall.HKEY_CURRENT_USER, subPtr, 0, syscall.KEY_READ, &h); err != nil {
+		return ""
+	}
+	defer syscall.RegCloseKey(h)
+
+	buf := make([]uint16, 1024)
+	for idx := uint32(0); ; idx++ {
+		nameLen := uint32(len(buf))
+		r1, _, _ := procRegEnumValueW.Call(
+			uintptr(h),
+			uintptr(idx),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&nameLen)),
+			0, 0, 0, 0,
+		)
+		if r1 == errorNoMoreItems {
+			break
+		}
+		if r1 != 0 {
+			continue
+		}
+		valName := syscall.UTF16ToString(buf[:nameLen])
+		lower := strings.ToLower(valName)
+		if !strings.Contains(lower, "bilibili") && !strings.Contains(valName, "哔哩哔哩") {
+			continue
+		}
+		if hit := resolveCandidatePath(valName); hit != "" {
+			return hit
+		}
+	}
+	return ""
 }
 
 func isBiliUninstallEntry(subKeyName, displayName, publisher, installLoc, displayIcon, uninstallStr string) bool {
@@ -399,8 +540,68 @@ func detectRunningWindowsBiliPath() string {
 	return ""
 }
 
+func detectFromWindowsShortcuts() string {
+	dirs := []string{
+		filepath.Join(os.Getenv("ProgramData"), "Microsoft", "Windows", "Start Menu", "Programs"),
+		filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs"),
+		windowsDesktopDir(),
+	}
+	var lnks []string
+	for _, root := range dirs {
+		if root == "" || !fileExists(root) {
+			continue
+		}
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				rel, _ := filepath.Rel(root, p)
+				if rel != "." && strings.Count(rel, string(os.PathSeparator)) >= 2 {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			name := d.Name()
+			if !strings.EqualFold(filepath.Ext(name), ".lnk") {
+				return nil
+			}
+			lower := strings.ToLower(name)
+			if isUninstallerName(name) || strings.Contains(name, "增强") || strings.Contains(lower, "enhancer") {
+				return nil
+			}
+			if strings.Contains(lower, "bilibili") || strings.Contains(name, "哔哩哔哩") {
+				lnks = append(lnks, p)
+			}
+			return nil
+		})
+	}
+	if len(lnks) == 0 {
+		return ""
+	}
+	psQuote := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+	var sb strings.Builder
+	sb.WriteString("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n")
+	sb.WriteString("$ws = New-Object -ComObject WScript.Shell\n")
+	for _, lnk := range lnks {
+		sb.WriteString(fmt.Sprintf("try { $t = $ws.CreateShortcut('%s').TargetPath; if ($t) { Write-Output $t } } catch {}\n", psQuote(lnk)))
+	}
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellUTF16Base64(sb.String()))
+	hideCmdWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if hit := resolveCandidatePath(line); hit != "" {
+			return hit
+		}
+	}
+	return ""
+}
+
 func detectWindowsBiliPath() string {
-	// 1. Common default directories
+	// 1. Common environment-based directories
 	dirs := []string{
 		filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "bilibili"),
 		filepath.Join(os.Getenv("LOCALAPPDATA"), "bilibili"),
@@ -413,7 +614,25 @@ func detectWindowsBiliPath() string {
 		}
 	}
 
-	// 2. Native Win32 Registry lookup (Uninstall keys across 64-bit & 32-bit views, HKLM & HKCU)
+	// 2. Common directories across all fixed local drives (covers D:\Program Files\bilibili, etc.)
+	subDirs := []string{
+		filepath.Join("Program Files", "bilibili"),
+		filepath.Join("Program Files (x86)", "bilibili"),
+		filepath.Join("ProgramFiles", "bilibili"),
+		"bilibili",
+		"Bilibili",
+		filepath.Join("Software", "bilibili"),
+		filepath.Join("Apps", "bilibili"),
+	}
+	for _, root := range fixedDriveRoots() {
+		for _, sub := range subDirs {
+			if hit := findBiliExeInDir(filepath.Join(root, sub)); hit != "" {
+				return hit
+			}
+		}
+	}
+
+	// 3. Native Win32 Registry lookup (Uninstall keys across 64-bit & 32-bit views, HKLM & HKCU)
 	type regTarget struct {
 		root   syscall.Handle
 		access uint32
@@ -430,7 +649,7 @@ func detectWindowsBiliPath() string {
 		}
 	}
 
-	// 3. App Paths & bilibili:// protocol handler
+	// 4. App Paths, bilibili:// protocol handler & Windows MuiCache
 	for _, root := range []syscall.Handle{syscall.HKEY_CURRENT_USER, syscall.HKEY_LOCAL_MACHINE} {
 		for _, exe := range windowsBiliExeNames {
 			if v, ok := regReadString(root, `Software\Microsoft\Windows\CurrentVersion\App Paths\`+exe, "", syscall.KEY_READ); ok {
@@ -450,9 +669,17 @@ func detectWindowsBiliPath() string {
 			return hit
 		}
 	}
+	if hit := searchMuiCache(); hit != "" {
+		return hit
+	}
 
-	// 4. Fallback: query currently running Bilibili process path (covers portable installs)
+	// 5. Currently running Bilibili process path (covers portable installs)
 	if hit := detectRunningWindowsBiliPath(); hit != "" {
+		return hit
+	}
+
+	// 6. Start Menu & Desktop shortcuts (.lnk)
+	if hit := detectFromWindowsShortcuts(); hit != "" {
 		return hit
 	}
 
@@ -525,40 +752,60 @@ func postCloseToPIDs(pids []uint32) {
 	_, _, _ = procEnumWindows.Call(cb, 0)
 }
 
-func quitWindowsBili(extraExeNames ...string) {
+func quitWindowsBili(extraExeNames ...string) error {
 	pids := findWindowsBiliPIDs(extraExeNames...)
 	if len(pids) == 0 {
-		return
+		return nil
 	}
 	// First request graceful shutdown via WM_CLOSE
 	postCloseToPIDs(pids)
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if !isWindowsBiliRunning(extraExeNames...) {
-			return
+			// Give Electron/Windows time to release SingletonLock & pipes
+			time.Sleep(500 * time.Millisecond)
+			return nil
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	// Force terminate remaining renderer/main processes
-	for _, pid := range findWindowsBiliPIDs(extraExeNames...) {
-		h, err := syscall.OpenProcess(processTerminate, false, pid)
-		if err != nil {
-			continue
+	// Force terminate remaining renderer/main processes (repeat up to 3 rounds in case relauncher spawns)
+	var accessDenied bool
+	for round := 0; round < 3; round++ {
+		rem := findWindowsBiliPIDs(extraExeNames...)
+		if len(rem) == 0 {
+			time.Sleep(500 * time.Millisecond)
+			return nil
 		}
-		_ = syscall.TerminateProcess(h, 0)
-		_ = syscall.CloseHandle(h)
+		for _, pid := range rem {
+			h, err := syscall.OpenProcess(processTerminate, false, pid)
+			if err != nil {
+				if err == syscall.ERROR_ACCESS_DENIED {
+					accessDenied = true
+				}
+				continue
+			}
+			_ = syscall.TerminateProcess(h, 0)
+			_ = syscall.CloseHandle(h)
+		}
+		waitDeadline := time.Now().Add(1500 * time.Millisecond)
+		for time.Now().Before(waitDeadline) {
+			if !isWindowsBiliRunning(extraExeNames...) {
+				time.Sleep(500 * time.Millisecond)
+				return nil
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
 	}
 
-	// Wait up to 4s until all processes exit and release single-instance locks
-	waitDeadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(waitDeadline) {
-		if !isWindowsBiliRunning(extraExeNames...) {
-			time.Sleep(300 * time.Millisecond)
-			return
+	if isWindowsBiliRunning(extraExeNames...) {
+		if accessDenied {
+			return fmt.Errorf("无法关闭已运行的哔哩哔哩进程（权限不足，客户端可能以管理员权限运行）。请先在右下角托盘完全退出哔哩哔哩后重试，或以管理员身份运行本程序")
 		}
-		time.Sleep(150 * time.Millisecond)
+		return fmt.Errorf("无法完全结束已运行的哔哩哔哩进程，请先手动退出哔哩哔哩（含系统托盘图标）后重试")
 	}
+	time.Sleep(500 * time.Millisecond)
+	return nil
 }
 
 func windowsDesktopDir() string {

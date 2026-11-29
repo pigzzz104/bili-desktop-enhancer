@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -363,8 +364,25 @@ func (m *MainInspector) Close() {
 	m.lastAppliedMode = ""
 }
 
+var loopbackTransport = &http.Transport{
+	Proxy:             nil,
+	DisableKeepAlives: true,
+}
+
+func IsTCPPortInUse(port int) bool {
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 func FetchJSON(rawURL string, timeout time.Duration, out any) error {
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: loopbackTransport,
+	}
 	resp, err := client.Get(rawURL)
 	if err != nil {
 		return err

@@ -40,12 +40,31 @@ function findWinBiliInDir(dir) {
 function detectWindowsBiliPath() {
   if (cachedWinBiliPath && fs.existsSync(cachedWinBiliPath)) return cachedWinBiliPath;
 
+  const stateFile = path.join(os.homedir(), '.bili-desktop-enhancer', 'host-state.json');
+  try {
+    if (fs.existsSync(stateFile)) {
+      const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (st?.lastBiliPath && fs.existsSync(st.lastBiliPath)) {
+        cachedWinBiliPath = st.lastBiliPath;
+        return st.lastBiliPath;
+      }
+    }
+  } catch {}
+
   const dirs = [
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'bilibili'),
     path.join(process.env.LOCALAPPDATA || '', 'bilibili'),
     path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'bilibili'),
     path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'bilibili'),
   ];
+  for (const drive of ['C', 'D', 'E', 'F']) {
+    dirs.push(
+      `${drive}:\\Program Files\\bilibili`,
+      `${drive}:\\Program Files (x86)\\bilibili`,
+      `${drive}:\\ProgramFiles\\bilibili`,
+      `${drive}:\\bilibili`
+    );
+  }
   for (const d of dirs) {
     const hit = findWinBiliInDir(d);
     if (hit) {

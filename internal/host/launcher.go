@@ -17,8 +17,51 @@ import (
 
 const (
 	markerFilename      = ".bde-launcher.json"
+	hostStateFilename   = "host-state.json"
 	defaultLauncherName = "哔哩哔哩 (增强)"
 )
+
+type hostState struct {
+	LastBiliPath string `json:"lastBiliPath,omitempty"`
+	UpdatedAt    string `json:"updatedAt,omitempty"`
+}
+
+func hostStatePath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".bili-desktop-enhancer", hostStateFilename)
+}
+
+func LoadSavedBiliPath() string {
+	raw, err := os.ReadFile(hostStatePath())
+	if err != nil {
+		return ""
+	}
+	var st hostState
+	if json.Unmarshal(raw, &st) != nil {
+		return ""
+	}
+	p := strings.TrimSpace(st.LastBiliPath)
+	if p == "" || !fileExists(p) {
+		return ""
+	}
+	return p
+}
+
+func SaveDetectedBiliPath(p string) {
+	p = strings.TrimSpace(p)
+	if p == "" || !fileExists(p) {
+		return
+	}
+	statePath := hostStatePath()
+	_ = os.MkdirAll(filepath.Dir(statePath), 0o755)
+	st := hostState{
+		LastBiliPath: p,
+		UpdatedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+	if b, err := json.MarshalIndent(st, "", "  "); err == nil {
+		_ = os.WriteFile(statePath, b, 0o644)
+	}
+}
 
 type LauncherMeta struct {
 	ManagedBy string `json:"managedBy"`
@@ -74,7 +117,16 @@ func DetectOriginalBiliPath(customPath string) string {
 			}
 		}
 	case "windows":
-		return detectWindowsBiliPath()
+		if saved := LoadSavedBiliPath(); saved != "" {
+			if info, err := os.Stat(saved); err == nil && !info.IsDir() {
+				return saved
+			}
+		}
+		if hit := detectWindowsBiliPath(); hit != "" {
+			SaveDetectedBiliPath(hit)
+			return hit
+		}
+		return ""
 	default:
 		for _, p := range []string{"/usr/bin/bilibili", "/opt/bilibili/bilibili"} {
 			if fileExists(p) {
@@ -132,7 +184,7 @@ func IsBiliRunning(extraExeNames ...string) bool {
 	return false
 }
 
-func QuitExistingBili(extraExeNames ...string) {
+func QuitExistingBili(extraExeNames ...string) error {
 	switch runtime.GOOS {
 	case "darwin":
 		_ = exec.Command("osascript", "-e", `quit app "哔哩哔哩"`).Run()
@@ -141,9 +193,11 @@ func QuitExistingBili(extraExeNames ...string) {
 			_ = exec.Command("pkill", "-f", "哔哩哔哩.app/Contents/MacOS/哔哩哔哩").Run()
 		}
 		time.Sleep(400 * time.Millisecond)
+		return nil
 	case "windows":
-		quitWindowsBili(extraExeNames...)
+		return quitWindowsBili(extraExeNames...)
 	}
+	return nil
 }
 
 func sanitizeName(raw string) string {

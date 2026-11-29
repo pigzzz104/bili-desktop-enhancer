@@ -3,9 +3,9 @@
 package host
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
-	"os"
 )
 
 func hideCmdWindow(_ *exec.Cmd) {}
@@ -15,6 +15,10 @@ func HasConsole() bool {
 }
 
 func ShowErrorDialog(_, _ string) {}
+
+func PromptForBiliBinary() string {
+	return ""
+}
 
 func AcquireSingleInstance(_ int) (func(), bool) {
 	return func() {}, false
@@ -30,7 +34,9 @@ func isWindowsBiliRunning(_ ...string) bool {
 	return false
 }
 
-func quitWindowsBili(_ ...string) {}
+func quitWindowsBili(_ ...string) error {
+	return nil
+}
 
 func windowsDesktopDir() string {
 	home, _ := os.UserHomeDir()

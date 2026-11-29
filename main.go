@@ -150,16 +150,27 @@ func main() {
 	verbose := flag.Bool("verbose", false, "输出详细日志")
 	flag.Parse()
 
+	explicitPort := false
+	explicitInspectPort := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			explicitPort = true
+		} else if f.Name == "inspect-port" {
+			explicitInspectPort = true
+		}
+	})
+
 	initLogger()
 	defer closeLogger()
 
+	actualPort := *port
 	inspectPort := *inspectPortFlag
 	if inspectPort <= 0 {
-		inspectPort = *port + 7
+		inspectPort = actualPort + 7
 	}
 
 	if *createLauncher != "" {
-		res, err := host.CreateAppLauncher(*createLauncher, *port, "user")
+		res, err := host.CreateAppLauncher(*createLauncher, actualPort, "user")
 		if err != nil {
 			fatalf("[BDE] 创建启动器失败: %v", err)
 		}
@@ -175,17 +186,44 @@ func main() {
 		return
 	}
 
-	releaseLock, alreadyRunning := host.AcquireSingleInstance(*port)
+	releaseLock, alreadyRunning := host.AcquireSingleInstance(actualPort)
 	defer releaseLock()
 
-	cdpBase := fmt.Sprintf("http://127.0.0.1:%d", *port)
+	cdpBase := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
 	var verCheck map[string]any
 	cdpAlive := host.FetchJSON(cdpBase+"/json/version", 800*time.Millisecond, &verCheck) == nil
 
-	if alreadyRunning && cdpAlive {
-		logf("[BDE] 检测到端口 %d 已有增强宿主在运行，激活现有客户端窗口并退出重复实例", *port)
-		host.FocusRunningBiliWindow()
+	if alreadyRunning {
+		if cdpAlive {
+			logf("[BDE] 检测到端口 %d 已有增强宿主在运行，激活现有客户端窗口并退出重复实例", actualPort)
+			host.FocusRunningBiliWindow()
+			return
+		}
+		// Another instance is actively launching or restarting Bilibili; wait briefly without interfering
+		logf("[BDE] 检测到端口 %d 已有增强宿主正在启动中，等待其就绪后退出重复实例", actualPort)
+		for i := 0; i < 8; i++ {
+			time.Sleep(500 * time.Millisecond)
+			if host.FetchJSON(cdpBase+"/json/version", 500*time.Millisecond, &verCheck) == nil {
+				host.FocusRunningBiliWindow()
+				return
+			}
+		}
 		return
+	}
+
+	// If default CDP port is occupied by a non-CDP process, auto-pick a free nearby port
+	if !cdpAlive && !*attachOnly && !explicitPort && host.IsTCPPortInUse(actualPort) {
+		for cand := actualPort + 1; cand <= actualPort+20; cand++ {
+			if !host.IsTCPPortInUse(cand) {
+				logf("[BDE] 默认调试端口 %d 已被其他程序占用，自动切换至空闲端口 %d", actualPort, cand)
+				actualPort = cand
+				if !explicitInspectPort {
+					inspectPort = actualPort + 7
+				}
+				cdpBase = fmt.Sprintf("http://127.0.0.1:%d", actualPort)
+				break
+			}
+		}
 	}
 
 	defaultCfg := loadDefaultConfig()
@@ -198,7 +236,7 @@ func main() {
 	mainInspector := host.NewMainInspector(inspectPort, *verbose)
 
 	getHostInfo := func() map[string]any {
-		return host.GetLauncherStatus(*port, inspectPort, mainInspector.Connected())
+		return host.GetLauncherStatus(actualPort, inspectPort, mainInspector.Connected())
 	}
 
 	broadcastHostInfo := func() map[string]any {
@@ -251,7 +289,7 @@ func main() {
 			case "launcher:create":
 				name, _ := params["appName"].(string)
 				scope, _ := params["installScope"].(string)
-				p := *port
+				p := actualPort
 				if pv, ok := params["port"].(float64); ok && pv >= 1024 {
 					p = int(pv)
 				}
@@ -278,43 +316,91 @@ func main() {
 	if !cdpAlive && !*attachOnly {
 		bin := host.DetectBiliBinary(*appPath)
 		if bin == "" {
-			fatalf("[BDE] 未找到哔哩哔哩客户端，请确认已安装原版客户端，或通过命令行参数 -app 指定路径（例如 -app \"D:\\ProgramFiles\\bilibili\\哔哩哔哩.exe\"）")
+			if chosen := host.PromptForBiliBinary(); chosen != "" {
+				bin = host.DetectBiliBinary(chosen)
+			}
 		}
+		if bin == "" {
+			fatalf("[BDE] 未找到哔哩哔哩客户端，请确认已安装原版客户端，或通过命令行参数 -app 指定路径（例如 -app \"D:\\Program Files\\bilibili\\哔哩哔哩.exe\"）")
+		}
+		host.SaveDetectedBiliPath(bin)
 		exeName := filepath.Base(bin)
 
 		if host.IsBiliRunning(exeName) {
 			if *restart {
 				logf("[BDE] 检测到客户端已在无调试模式运行，正在重启以启用调试端口...")
-				host.QuitExistingBili(exeName)
+				if err := host.QuitExistingBili(exeName); err != nil {
+					fatalf("[BDE] %v", err)
+				}
 			} else {
 				fatalf("[BDE] 客户端已在无调试模式下运行，请先退出或启用 -restart")
 			}
 		}
 
-		logf("[BDE] 启动客户端: %s (CDP %d / Inspect %d)...", bin, *port, inspectPort)
-		cmd := exec.Command(bin,
-			fmt.Sprintf("--remote-debugging-port=%d", *port),
-			fmt.Sprintf("--inspect=%d", inspectPort),
-		)
-		cmd.Dir = filepath.Dir(bin)
-		if err := cmd.Start(); err != nil {
+		launchClient := func(attempt int) (*exec.Cmd, chan error, error) {
+			logf("[BDE] 启动客户端 (第 %d 次): %s (CDP %d / Inspect %d)...", attempt, bin, actualPort, inspectPort)
+			cmd := exec.Command(bin,
+				fmt.Sprintf("--remote-debugging-port=%d", actualPort),
+				fmt.Sprintf("--inspect=%d", inspectPort),
+			)
+			cmd.Dir = filepath.Dir(bin)
+			if err := cmd.Start(); err != nil {
+				return nil, nil, err
+			}
+			pid := cmd.Process.Pid
+			logf("[BDE] 已拉起客户端进程 PID=%d", pid)
+			exitCh := make(chan error, 1)
+			go func() {
+				exitCh <- cmd.Wait()
+			}()
+			return cmd, exitCh, nil
+		}
+
+		_, exitCh, err := launchClient(1)
+		if err != nil {
 			fatalf("[BDE] 启动客户端失败 (%s): %v", bin, err)
 		}
-		go func() { _ = cmd.Wait() }()
 
-		for i := 0; i < 60; i++ {
+		var lastErr error
+		retried := false
+		for i := 0; i < 88; i++ {
 			time.Sleep(400 * time.Millisecond)
-			if host.FetchJSON(cdpBase+"/json/version", 600*time.Millisecond, &verCheck) == nil {
+			select {
+			case waitErr := <-exitCh:
+				logf("[BDE] 初始客户端进程已退出 (t=%.1fs, err=%v)", float64(i+1)*0.4, waitErr)
+				exitCh = nil
+			default:
+			}
+
+			if err := host.FetchJSON(cdpBase+"/json/version", 600*time.Millisecond, &verCheck); err == nil {
 				cdpAlive = true
 				break
+			} else {
+				lastErr = err
+			}
+
+			// If all Bilibili processes disappeared after 6s without opening CDP, retry once cleanly
+			if !retried && i >= 15 && !host.IsBiliRunning(exeName) {
+				retried = true
+				logf("[BDE] 检测到客户端进程已提前退出且调试端口未就绪，尝试重新启动...")
+				time.Sleep(500 * time.Millisecond)
+				if _, nextExitCh, rErr := launchClient(2); rErr == nil {
+					exitCh = nextExitCh
+				} else {
+					logf("[BDE] 重新启动客户端失败: %v", rErr)
+				}
 			}
 		}
 		if !cdpAlive {
-			fatalf("[BDE] 等待调试端口 %d 超时，请确认哔哩哔哩客户端已完全关闭后重试", *port)
+			runningNow := host.IsBiliRunning(exeName)
+			fatalf(
+				"[BDE] 等待调试端口 %d 超时（客户端进程存活=%t，最后错误=%v）。请先在系统托盘完全退出哔哩哔哩后重试，或确认客户端未以管理员权限运行",
+				actualPort, runningNow, lastErr,
+			)
 		}
-		logf("[BDE] 已连接客户端调试端口 %d", *port)
+		logf("[BDE] 已连接客户端调试端口 %d", actualPort)
 	} else if cdpAlive {
-		logf("[BDE] 已附加到现有调试端口 %d", *port)
+		logf("[BDE] 已附加到现有调试端口 %d", actualPort)
 	}
 
 	everConnected := cdpAlive
