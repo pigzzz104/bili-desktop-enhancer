@@ -1374,7 +1374,15 @@
     });
   }
 
+  function isHostMounted() {
+    if (!hostEl || !hostEl.isConnected) return false;
+    if (hostEl.ownerDocument && hostEl.ownerDocument !== document) return false;
+    if (document.body?.contains && !document.body.contains(hostEl)) return false;
+    return true;
+  }
+
   function setOpen(next, tab) {
+    if (!isHostMounted()) mount();
     isOpen = !!next;
     if (tab) activeTab = tab;
     if (isOpen && activeTab === 'settings') {
@@ -1443,10 +1451,14 @@
     render();
   }
 
-  const dockMo = new MutationObserver(() => syncNativeDockEntry());
+  const dockMo = new MutationObserver(() => {
+    if (document.body && !isHostMounted()) mount();
+    syncNativeDockEntry();
+  });
   const startDockWatch = () => {
     if (!document.documentElement) return;
     dockMo.observe(document.documentElement, { childList: true, subtree: true });
+    if (document.body && !isHostMounted()) mount();
     syncNativeDockEntry();
   };
 

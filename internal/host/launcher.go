@@ -47,8 +47,19 @@ func fileExists(p string) bool {
 }
 
 func DetectOriginalBiliPath(customPath string) string {
-	if customPath != "" && fileExists(customPath) {
-		return customPath
+	if customPath != "" {
+		if info, err := os.Stat(customPath); err == nil {
+			if runtime.GOOS == "windows" && info.IsDir() {
+				for _, name := range []string{"哔哩哔哩.exe", "bilibili.exe", "Bilibili.exe"} {
+					cand := filepath.Join(customPath, name)
+					if fileExists(cand) {
+						return cand
+					}
+				}
+			} else {
+				return customPath
+			}
+		}
 	}
 	home, _ := os.UserHomeDir()
 	switch runtime.GOOS {
@@ -63,28 +74,7 @@ func DetectOriginalBiliPath(customPath string) string {
 			}
 		}
 	case "windows":
-		for _, p := range []string{
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "bilibili", "bilibili.exe"),
-			filepath.Join(os.Getenv("PROGRAMFILES"), "bilibili", "bilibili.exe"),
-			filepath.Join(os.Getenv("PROGRAMFILES(X86)"), "bilibili", "bilibili.exe"),
-		} {
-			if fileExists(p) {
-				return p
-			}
-		}
-		re := regexp.MustCompile(`(?i)([A-Za-z]:\\[^\r\n"]*bilibili\.exe)`)
-		for _, key := range []string{
-			`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall`,
-			`HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`,
-			`HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
-		} {
-			out, err := exec.Command("reg", "query", key, "/s", "/f", "bilibili.exe").Output()
-			if err == nil {
-				if m := re.FindStringSubmatch(string(out)); len(m) > 1 && fileExists(m[1]) {
-					return m[1]
-				}
-			}
-		}
+		return detectWindowsBiliPath()
 	default:
 		for _, p := range []string{"/usr/bin/bilibili", "/opt/bilibili/bilibili"} {
 			if fileExists(p) {
@@ -96,11 +86,13 @@ func DetectOriginalBiliPath(customPath string) string {
 }
 
 func DetectBiliBinary(customPath string) string {
-	if customPath != "" && fileExists(customPath) {
-		if runtime.GOOS == "darwin" && strings.HasSuffix(customPath, ".app") {
-			return resolveMacExecutable(customPath)
+	if customPath != "" {
+		if orig := DetectOriginalBiliPath(customPath); orig != "" {
+			if runtime.GOOS == "darwin" && strings.HasSuffix(orig, ".app") {
+				return resolveMacExecutable(orig)
+			}
+			return orig
 		}
-		return customPath
 	}
 	orig := DetectOriginalBiliPath("")
 	if orig == "" {
@@ -129,19 +121,18 @@ func resolveMacExecutable(appPath string) string {
 	return ""
 }
 
-func IsBiliRunning() bool {
+func IsBiliRunning(extraExeNames ...string) bool {
 	switch runtime.GOOS {
 	case "darwin":
 		out, _ := exec.Command("pgrep", "-f", "哔哩哔哩.app/Contents/MacOS/哔哩哔哩").Output()
 		return len(strings.TrimSpace(string(out))) > 0
 	case "windows":
-		out, _ := exec.Command("tasklist", "/FI", "IMAGENAME eq bilibili.exe", "/NH").Output()
-		return strings.Contains(strings.ToLower(string(out)), "bilibili.exe")
+		return isWindowsBiliRunning(extraExeNames...)
 	}
 	return false
 }
 
-func QuitExistingBili() {
+func QuitExistingBili(extraExeNames ...string) {
 	switch runtime.GOOS {
 	case "darwin":
 		_ = exec.Command("osascript", "-e", `quit app "哔哩哔哩"`).Run()
@@ -149,8 +140,9 @@ func QuitExistingBili() {
 		if IsBiliRunning() {
 			_ = exec.Command("pkill", "-f", "哔哩哔哩.app/Contents/MacOS/哔哩哔哩").Run()
 		}
+		time.Sleep(400 * time.Millisecond)
 	case "windows":
-		_ = exec.Command("taskkill", "/IM", "bilibili.exe", "/F").Run()
+		quitWindowsBili(extraExeNames...)
 	}
 }
 
@@ -444,7 +436,7 @@ exec /usr/bin/open -a "$TARGET_APP" --args --remote-debugging-port="$PORT" --ins
 func createWindowsShortcut(appName string, port int) (map[string]any, error) {
 	origExe := DetectOriginalBiliPath("")
 	if origExe == "" {
-		return nil, errors.New("未找到 bilibili.exe")
+		return nil, errors.New("未找到哔哩哔哩客户端可执行文件（哔哩哔哩.exe / bilibili.exe）")
 	}
 	selfBin, err := installStableSelfBinary()
 	if err != nil {
@@ -452,7 +444,7 @@ func createWindowsShortcut(appName string, port int) (map[string]any, error) {
 	}
 	safeName := sanitizeName(appName)
 	home, _ := os.UserHomeDir()
-	lnkPath := filepath.Join(home, "Desktop", safeName+".lnk")
+	lnkPath := filepath.Join(windowsDesktopDir(), safeName+".lnk")
 
 	psQuote := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
 	ps := fmt.Sprintf(`
@@ -465,7 +457,10 @@ $s.IconLocation = '%s,0'
 $s.Save()
 `, psQuote(lnkPath), psQuote(selfBin), port, port+7, psQuote(filepath.Dir(selfBin)), psQuote(origExe))
 
-	if out, err := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps).CombinedOutput(); err != nil {
+	encoded := encodePowerShellUTF16Base64(ps)
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", encoded)
+	hideCmdWindow(cmd)
+	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("创建快捷方式失败: %s", strings.TrimSpace(string(out)))
 	}
 

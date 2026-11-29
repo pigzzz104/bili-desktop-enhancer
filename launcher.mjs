@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execSync } from 'node:child_process';
+import { spawn, execSync, execFileSync } from 'node:child_process';
 import { DEFAULT_CONFIG, deepMerge } from './src/shared/default-config.mjs';
 import { buildInjectBundle } from './src/bundle.mjs';
 import { buildMainUpdaterPatchScript } from './src/host/main-updater.mjs';
@@ -75,7 +75,19 @@ function saveConfig(cfg) {
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), 'utf8');
 }
 
-function isBiliRunningWithoutDebug() {
+function runHiddenPS(script) {
+  const encoded = Buffer.from(
+    `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n${script}`,
+    'utf16le'
+  ).toString('base64');
+  return execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+    { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+}
+
+function isBiliRunningWithoutDebug(binPath = '') {
   try {
     if (process.platform === 'darwin') {
       const out = execSync('pgrep -f "哔哩哔哩.app/Contents/MacOS/哔哩哔哩" || true', {
@@ -84,21 +96,37 @@ function isBiliRunningWithoutDebug() {
       return out.length > 0;
     }
     if (process.platform === 'win32') {
-      const out = execSync('tasklist /FI "IMAGENAME eq bilibili.exe" /NH', { encoding: 'utf8' });
-      return /bilibili\.exe/i.test(out);
+      const names = ['哔哩哔哩', 'bilibili'];
+      if (binPath) {
+        const base = path.basename(binPath, path.extname(binPath));
+        if (base && !names.includes(base)) names.push(base);
+      }
+      const listExpr = names.map((n) => `'${n.replace(/'/g, "''")}'`).join(',');
+      const out = runHiddenPS(
+        `@(Get-Process -ErrorAction SilentlyContinue | Where-Object { @(${listExpr}) -contains $_.ProcessName }).Count`
+      );
+      return Number(out) > 0;
     }
   } catch {}
   return false;
 }
 
-function quitExistingBili() {
+function quitExistingBili(binPath = '') {
   try {
     if (process.platform === 'darwin') {
       execSync(
         'osascript -e \'quit app "哔哩哔哩"\' 2>/dev/null || pkill -f "哔哩哔哩.app/Contents/MacOS/哔哩哔哩" || true'
       );
     } else if (process.platform === 'win32') {
-      execSync('taskkill /IM bilibili.exe /F >nul 2>&1 || exit /b 0');
+      const names = ['哔哩哔哩', 'bilibili'];
+      if (binPath) {
+        const base = path.basename(binPath, path.extname(binPath));
+        if (base && !names.includes(base)) names.push(base);
+      }
+      const listExpr = names.map((n) => `'${n.replace(/'/g, "''")}'`).join(',');
+      runHiddenPS(
+        `Get-Process -ErrorAction SilentlyContinue | Where-Object { @(${listExpr}) -contains $_.ProcessName } | Stop-Process -Force -ErrorAction SilentlyContinue`
+      );
     }
   } catch {}
 }
@@ -270,95 +298,76 @@ class MainProcessInspector {
   constructor(inspectPort, verbose) {
     this.inspectPort = inspectPort;
     this.verbose = verbose;
-    this.ws = null;
-    this.nextId = 1;
-    this.pending = new Map();
     this.connected = false;
+    this.lastTargetId = null;
     this.lastAppliedMode = null;
   }
 
   async ensureConnectedAndApply(mode) {
-    if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
-      if (this.lastAppliedMode !== mode) {
-        await this.applyUpdaterMode(mode);
-      }
-      return true;
-    }
     try {
       const list = await fetchJson(`http://127.0.0.1:${this.inspectPort}/json/list`, 800);
       const nodeTarget = Array.isArray(list) ? list.find((t) => t.webSocketDebuggerUrl) : null;
-      if (!nodeTarget) return false;
+      if (!nodeTarget) {
+        this.connected = false;
+        this.lastTargetId = null;
+        this.lastAppliedMode = null;
+        return false;
+      }
+      if (this.connected && this.lastTargetId === nodeTarget.id && this.lastAppliedMode === mode) {
+        return true;
+      }
 
-      await new Promise((resolve, reject) => {
+      const res = await new Promise((resolve, reject) => {
         const ws = new WebSocket(nodeTarget.webSocketDebuggerUrl);
-        this.ws = ws;
+        let settled = false;
+        const finish = (err, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try { ws.close(); } catch {}
+          if (err) reject(err);
+          else resolve(val);
+        };
+        const timer = setTimeout(() => finish(new Error('Main inspector timeout')), 5000);
         ws.addEventListener('open', () => {
-          this.connected = true;
-          resolve();
+          ws.send(
+            JSON.stringify({
+              id: 1,
+              method: 'Runtime.evaluate',
+              params: { expression: buildMainUpdaterPatchScript(mode), returnByValue: true },
+            })
+          );
         });
-        ws.addEventListener('error', (err) => {
-          if (!this.connected) reject(err);
-        });
-        ws.addEventListener('close', () => {
-          this.connected = false;
-          this.lastAppliedMode = null;
-          for (const { reject: rej } of this.pending.values()) rej(new Error('closed'));
-          this.pending.clear();
-        });
+        ws.addEventListener('error', (err) => finish(err));
+        ws.addEventListener('close', () => finish(new Error('closed')));
         ws.addEventListener('message', (ev) => {
           try {
             const msg = JSON.parse(String(ev.data));
-            if (msg.id && this.pending.has(msg.id)) {
-              const { resolve: res, reject: rej } = this.pending.get(msg.id);
-              this.pending.delete(msg.id);
-              if (msg.error) rej(new Error(msg.error.message));
-              else res(msg.result);
+            if (msg.id === 1) {
+              if (msg.error) finish(new Error(msg.error.message));
+              else finish(null, msg.result);
             }
           } catch {}
         });
       });
 
-      await this.applyUpdaterMode(mode);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  send(method, params = {}) {
-    if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('Main inspector not connected'));
-    }
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async applyUpdaterMode(mode) {
-    if (!this.connected) return false;
-    try {
-      const res = await this.send('Runtime.evaluate', {
-        expression: buildMainUpdaterPatchScript(mode),
-        returnByValue: true,
-      });
+      this.connected = true;
+      this.lastTargetId = nodeTarget.id;
       this.lastAppliedMode = mode;
       if (this.verbose) {
         console.log('[BDE] 主进程更新策略已应用:', res?.result?.value || mode);
       }
       return true;
-    } catch (err) {
-      if (this.verbose) console.warn('[BDE] 应用主进程更新策略失败:', err.message);
+    } catch {
+      this.connected = false;
       return false;
     }
   }
 
   close() {
     this.connected = false;
-    try {
-      this.ws?.close();
-    } catch {}
+    this.lastTargetId = null;
+    this.lastAppliedMode = null;
   }
 }
 
@@ -449,10 +458,16 @@ async function main() {
   } catch {}
 
   if (!cdpAlive && !opts.attachOnly) {
-    if (isBiliRunningWithoutDebug()) {
+    const bin = detectBiliBinary(opts.appPath);
+    if (!bin) {
+      console.error('未找到哔哩哔哩客户端，请通过 --app 指定可执行路径。');
+      process.exit(1);
+    }
+
+    if (isBiliRunningWithoutDebug(bin)) {
       if (opts.restart) {
         console.log('[BDE] 检测到哔哩哔哩正在无调试模式下运行，正在重启...');
-        quitExistingBili();
+        quitExistingBili(bin);
         await new Promise((r) => setTimeout(r, 1500));
       } else {
         console.error(
@@ -463,25 +478,16 @@ async function main() {
       }
     }
 
-    const bin = detectBiliBinary(opts.appPath);
-    if (!bin) {
-      console.error('未找到哔哩哔哩客户端，请通过 --app 指定可执行路径。');
-      process.exit(1);
-    }
-
     console.log(`[BDE] 正在启动哔哩哔哩客户端 (CDP ${opts.port} / Inspect ${opts.inspectPort})...`);
     const child = spawn(
       bin,
       [`--remote-debugging-port=${opts.port}`, `--inspect=${opts.inspectPort}`],
-      { detached: true, stdio: 'ignore' }
+      { detached: true, stdio: 'ignore', cwd: path.dirname(bin) }
     );
     child.unref();
 
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 60; i++) {
       await new Promise((r) => setTimeout(r, 400));
-      if (!mainInspector.connected) {
-        await mainInspector.ensureConnectedAndApply(currentConfig.updater?.mode || 'no_check');
-      }
       try {
         await fetchJson(`${cdpBase}/json/version`, 600);
         cdpAlive = true;

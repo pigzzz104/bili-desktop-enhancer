@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -15,6 +16,74 @@ import (
 
 	"github.com/pigzzz104/bili-desktop-enhancer/internal/host"
 )
+
+var (
+	logMu   sync.Mutex
+	logFile *os.File
+)
+
+func initLogger() {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	dir := filepath.Join(home, ".bili-desktop-enhancer")
+	_ = os.MkdirAll(dir, 0o755)
+	p := filepath.Join(dir, "daemon.log")
+	if info, err := os.Stat(p); err == nil && info.Size() > 2*1024*1024 {
+		_ = os.Truncate(p, 0)
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err == nil {
+		if outStat, err1 := os.Stdout.Stat(); err1 == nil {
+			if fStat, err2 := f.Stat(); err2 == nil && os.SameFile(outStat, fStat) {
+				_ = f.Close()
+				return
+			}
+		}
+		logFile = f
+	}
+}
+
+func closeLogger() {
+	logMu.Lock()
+	defer logMu.Unlock()
+	if logFile != nil {
+		_ = logFile.Close()
+		logFile = nil
+	}
+}
+
+func logf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	line := fmt.Sprintf("%s %s\n", time.Now().Format("2006-01-02 15:04:05"), msg)
+	logMu.Lock()
+	if logFile != nil {
+		_, _ = logFile.WriteString(line)
+	}
+	logMu.Unlock()
+	if host.HasConsole() {
+		fmt.Println(msg)
+	}
+}
+
+func fatalf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	line := fmt.Sprintf("%s [ERROR] %s\n", time.Now().Format("2006-01-02 15:04:05"), msg)
+	logMu.Lock()
+	if logFile != nil {
+		_, _ = logFile.WriteString(line)
+	}
+	logMu.Unlock()
+	if host.HasConsole() {
+		fmt.Fprintln(os.Stderr, msg)
+	} else {
+		logPath := filepath.Join(filepath.Dir(host.ConfigPath()), "daemon.log")
+		host.ShowErrorDialog("Bili Desktop Enhancer 启动失败", msg+"\n\n日志位置: "+logPath)
+	}
+	closeLogger()
+	os.Exit(1)
+}
 
 //go:embed src/shared/default-config.json src/inject/core.js src/inject/ui/icons.js src/inject/modules/updateControl.js src/inject/modules/speed.js src/inject/modules/homeFilter.js src/inject/modules/elementCustom.js src/inject/ui/panel.js
 var embeddedFS embed.FS
@@ -48,11 +117,12 @@ func buildInjectBundle(defaultCfg, currentCfg, hostInfo map[string]any) string {
 
 	var sb strings.Builder
 	sb.WriteString("(function __BiliDesktopEnhancerBootstrap__() {\n")
-	sb.WriteString("  if (window.__BDE_BOOTSTRAPPED__) {\n")
+	sb.WriteString("  if (window.__BDE_BOOTSTRAPPED__ && window.__BDE_DOC__ === document) {\n")
 	sb.WriteString(fmt.Sprintf("    if (typeof window.__BDE_RECEIVE_HOST_CONFIG__ === 'function') window.__BDE_RECEIVE_HOST_CONFIG__(%s);\n", curJSON))
 	sb.WriteString(fmt.Sprintf("    if (typeof window.__BDE_RECEIVE_HOST_INFO__ === 'function') window.__BDE_RECEIVE_HOST_INFO__(%s);\n", infoJSON))
 	sb.WriteString("    return;\n  }\n")
 	sb.WriteString("  window.__BDE_BOOTSTRAPPED__ = true;\n")
+	sb.WriteString("  window.__BDE_DOC__ = document;\n")
 	sb.WriteString(fmt.Sprintf("  window.__BDE_DEFAULT_CONFIG__ = %s;\n", defJSON))
 	sb.WriteString(fmt.Sprintf("  window.__BDE_INITIAL_CONFIG__ = %s;\n", curJSON))
 	sb.WriteString(fmt.Sprintf("  window.__BDE_HOST_INFO__ = %s;\n", infoJSON))
@@ -80,6 +150,9 @@ func main() {
 	verbose := flag.Bool("verbose", false, "输出详细日志")
 	flag.Parse()
 
+	initLogger()
+	defer closeLogger()
+
 	inspectPort := *inspectPortFlag
 	if inspectPort <= 0 {
 		inspectPort = *port + 7
@@ -88,19 +161,30 @@ func main() {
 	if *createLauncher != "" {
 		res, err := host.CreateAppLauncher(*createLauncher, *port, "user")
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "[BDE] 创建启动器失败:", err)
-			os.Exit(1)
+			fatalf("[BDE] 创建启动器失败: %v", err)
 		}
-		fmt.Println("[BDE] 已创建启动器:", res["path"])
+		logf("[BDE] 已创建启动器: %v", res["path"])
 		return
 	}
 	if *removeLauncher {
 		res, err := host.RemoveAppLauncher("")
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "[BDE] 移除启动器失败:", err)
-			os.Exit(1)
+			fatalf("[BDE] 移除启动器失败: %v", err)
 		}
-		fmt.Println("[BDE] 已移除启动器:", res["removed"])
+		logf("[BDE] 已移除启动器: %v", res["removed"])
+		return
+	}
+
+	releaseLock, alreadyRunning := host.AcquireSingleInstance(*port)
+	defer releaseLock()
+
+	cdpBase := fmt.Sprintf("http://127.0.0.1:%d", *port)
+	var verCheck map[string]any
+	cdpAlive := host.FetchJSON(cdpBase+"/json/version", 800*time.Millisecond, &verCheck) == nil
+
+	if alreadyRunning && cdpAlive {
+		logf("[BDE] 检测到端口 %d 已有增强宿主在运行，激活现有客户端窗口并退出重复实例", *port)
+		host.FocusRunningBiliWindow()
 		return
 	}
 
@@ -191,56 +275,46 @@ func main() {
 		},
 	}
 
-	cdpBase := fmt.Sprintf("http://127.0.0.1:%d", *port)
-	var verCheck map[string]any
-	cdpAlive := host.FetchJSON(cdpBase+"/json/version", 800*time.Millisecond, &verCheck) == nil
-
 	if !cdpAlive && !*attachOnly {
-		if host.IsBiliRunning() {
+		bin := host.DetectBiliBinary(*appPath)
+		if bin == "" {
+			fatalf("[BDE] 未找到哔哩哔哩客户端，请确认已安装原版客户端，或通过命令行参数 -app 指定路径（例如 -app \"D:\\ProgramFiles\\bilibili\\哔哩哔哩.exe\"）")
+		}
+		exeName := filepath.Base(bin)
+
+		if host.IsBiliRunning(exeName) {
 			if *restart {
-				fmt.Println("[BDE] 正在重启客户端以启用调试端口...")
-				host.QuitExistingBili()
-				time.Sleep(1200 * time.Millisecond)
+				logf("[BDE] 检测到客户端已在无调试模式运行，正在重启以启用调试端口...")
+				host.QuitExistingBili(exeName)
 			} else {
-				fmt.Fprintln(os.Stderr, "[BDE] 客户端已在无调试模式下运行，请先退出或启用 -restart")
-				os.Exit(1)
+				fatalf("[BDE] 客户端已在无调试模式下运行，请先退出或启用 -restart")
 			}
 		}
 
-		bin := host.DetectBiliBinary(*appPath)
-		if bin == "" {
-			fmt.Fprintln(os.Stderr, "[BDE] 未找到哔哩哔哩客户端，请通过 -app 指定路径")
-			os.Exit(1)
-		}
-
-		fmt.Printf("[BDE] 启动客户端 (CDP %d / Inspect %d)...\n", *port, inspectPort)
+		logf("[BDE] 启动客户端: %s (CDP %d / Inspect %d)...", bin, *port, inspectPort)
 		cmd := exec.Command(bin,
 			fmt.Sprintf("--remote-debugging-port=%d", *port),
 			fmt.Sprintf("--inspect=%d", inspectPort),
 		)
+		cmd.Dir = filepath.Dir(bin)
 		if err := cmd.Start(); err != nil {
-			fmt.Fprintln(os.Stderr, "[BDE] 启动客户端失败:", err)
-			os.Exit(1)
+			fatalf("[BDE] 启动客户端失败 (%s): %v", bin, err)
 		}
+		go func() { _ = cmd.Wait() }()
 
-		cfgMu.Lock()
-		initMode := host.GetUpdaterMode(currentCfg)
-		cfgMu.Unlock()
-
-		for i := 0; i < 45; i++ {
+		for i := 0; i < 60; i++ {
 			time.Sleep(400 * time.Millisecond)
-			if !mainInspector.Connected() {
-				mainInspector.EnsureAndApply(initMode)
-			}
 			if host.FetchJSON(cdpBase+"/json/version", 600*time.Millisecond, &verCheck) == nil {
 				cdpAlive = true
 				break
 			}
 		}
 		if !cdpAlive {
-			fmt.Fprintf(os.Stderr, "[BDE] 等待调试端口 %d 超时\n", *port)
-			os.Exit(1)
+			fatalf("[BDE] 等待调试端口 %d 超时，请确认哔哩哔哩客户端已完全关闭后重试", *port)
 		}
+		logf("[BDE] 已连接客户端调试端口 %d", *port)
+	} else if cdpAlive {
+		logf("[BDE] 已附加到现有调试端口 %d", *port)
 	}
 
 	everConnected := cdpAlive
@@ -291,6 +365,7 @@ func main() {
 			}
 			bundle := buildInjectBundle(defaultCfg, cfgCopy, getHostInfo())
 			if err := s.Inject(bundle); err != nil {
+				logf("[BDE] 注入失败 (%s): %v", t.URL, err)
 				s.Close()
 				continue
 			}
@@ -298,7 +373,7 @@ func main() {
 			sessMu.Lock()
 			sessions[t.ID] = s
 			sessMu.Unlock()
-			fmt.Printf("[BDE] 已注入: %s\n", t.Title)
+			logf("[BDE] 已注入: %s (%s)", t.Title, t.URL)
 		}
 
 		sessMu.Lock()

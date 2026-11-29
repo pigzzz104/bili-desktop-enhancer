@@ -224,13 +224,32 @@ func (s *CDPSession) Inject(bundleSource string) error {
 	if json.Unmarshal(res, &parsed) == nil {
 		s.preloadScriptID = parsed.Identifier
 	}
-	_, err = s.Send("Runtime.evaluate", map[string]any{
+	evalRes, err := s.Send("Runtime.evaluate", map[string]any{
 		"expression":            bundleSource,
 		"includeCommandLineAPI": false,
 		"silent":                false,
 		"returnByValue":         false,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	var evalParsed struct {
+		ExceptionDetails *struct {
+			Text      string `json:"text"`
+			LineNumber int   `json:"lineNumber"`
+			Exception *struct {
+				Description string `json:"description"`
+			} `json:"exception"`
+		} `json:"exceptionDetails"`
+	}
+	if json.Unmarshal(evalRes, &evalParsed) == nil && evalParsed.ExceptionDetails != nil {
+		desc := evalParsed.ExceptionDetails.Text
+		if evalParsed.ExceptionDetails.Exception != nil && evalParsed.ExceptionDetails.Exception.Description != "" {
+			desc = evalParsed.ExceptionDetails.Exception.Description
+		}
+		return fmt.Errorf("inject js exception at line %d: %s", evalParsed.ExceptionDetails.LineNumber, desc)
+	}
+	return nil
 }
 
 func (s *CDPSession) SyncConfig(cfg map[string]any, hostInfo map[string]any, bundleSource string) {
@@ -270,7 +289,8 @@ type MainInspector struct {
 	port            int
 	verbose         bool
 	mu              sync.Mutex
-	sess            *CDPSession
+	connected       bool
+	lastTargetID    string
 	lastAppliedMode string
 }
 
@@ -281,33 +301,19 @@ func NewMainInspector(port int, verbose bool) *MainInspector {
 func (m *MainInspector) Connected() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.sess != nil && !m.sess.IsClosed()
+	return m.connected
 }
 
+// EnsureAndApply uses a short-lived inspector WebSocket connection (connect -> evaluate -> close)
+// so Electron's main process never hangs waiting for a debugger to disconnect during relaunch or quit.
 func (m *MainInspector) EnsureAndApply(mode string) bool {
-	m.mu.Lock()
-	if m.sess != nil && !m.sess.IsClosed() {
-		if m.lastAppliedMode == mode {
-			m.mu.Unlock()
-			return true
-		}
-		sess := m.sess
-		m.mu.Unlock()
-		if _, err := sess.Send("Runtime.evaluate", map[string]any{
-			"expression":    BuildMainUpdaterPatchScript(mode),
-			"returnByValue": true,
-		}); err == nil {
-			m.mu.Lock()
-			m.lastAppliedMode = mode
-			m.mu.Unlock()
-			return true
-		}
-		return false
-	}
-	m.mu.Unlock()
-
 	var targets []CDPTarget
 	if err := FetchJSON(fmt.Sprintf("http://127.0.0.1:%d/json/list", m.port), 800*time.Millisecond, &targets); err != nil {
+		m.mu.Lock()
+		m.connected = false
+		m.lastTargetID = ""
+		m.lastAppliedMode = ""
+		m.mu.Unlock()
 		return false
 	}
 	var target CDPTarget
@@ -321,20 +327,29 @@ func (m *MainInspector) EnsureAndApply(mode string) bool {
 		return false
 	}
 
+	m.mu.Lock()
+	alreadyApplied := m.connected && m.lastTargetID == target.ID && m.lastAppliedMode == mode
+	m.mu.Unlock()
+	if alreadyApplied {
+		return true
+	}
+
 	sess := NewCDPSession(target, SessionHandlers{}, m.verbose)
 	if err := sess.Connect(); err != nil {
 		return false
 	}
+	defer sess.Close()
+
 	if _, err := sess.Send("Runtime.evaluate", map[string]any{
 		"expression":    BuildMainUpdaterPatchScript(mode),
 		"returnByValue": true,
 	}); err != nil {
-		sess.Close()
 		return false
 	}
 
 	m.mu.Lock()
-	m.sess = sess
+	m.connected = true
+	m.lastTargetID = target.ID
 	m.lastAppliedMode = mode
 	m.mu.Unlock()
 	return true
@@ -343,10 +358,9 @@ func (m *MainInspector) EnsureAndApply(mode string) bool {
 func (m *MainInspector) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.sess != nil {
-		m.sess.Close()
-		m.sess = nil
-	}
+	m.connected = false
+	m.lastTargetID = ""
+	m.lastAppliedMode = ""
 }
 
 func FetchJSON(rawURL string, timeout time.Duration, out any) error {

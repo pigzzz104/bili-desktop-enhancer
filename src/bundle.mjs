@@ -23,7 +23,7 @@ export function buildInjectBundle(currentConfig = DEFAULT_CONFIG, hostInfo = nul
   });
 
   return `(function __BiliDesktopEnhancerBootstrap__() {
-  if (window.__BDE_BOOTSTRAPPED__) {
+  if (window.__BDE_BOOTSTRAPPED__ && window.__BDE_DOC__ === document) {
     if (typeof window.__BDE_RECEIVE_HOST_CONFIG__ === 'function') {
       window.__BDE_RECEIVE_HOST_CONFIG__(${JSON.stringify(currentConfig)});
     }
@@ -33,6 +33,7 @@ export function buildInjectBundle(currentConfig = DEFAULT_CONFIG, hostInfo = nul
     return;
   }
   window.__BDE_BOOTSTRAPPED__ = true;
+  window.__BDE_DOC__ = document;
   window.__BDE_DEFAULT_CONFIG__ = ${JSON.stringify(DEFAULT_CONFIG)};
   window.__BDE_INITIAL_CONFIG__ = ${JSON.stringify(currentConfig)};
   window.__BDE_HOST_INFO__ = ${JSON.stringify(hostInfo)};

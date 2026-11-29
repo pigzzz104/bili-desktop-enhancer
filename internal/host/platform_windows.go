@@ -1,0 +1,587 @@
+//go:build windows
+
+package host
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf16"
+	"unsafe"
+)
+
+const (
+	createNoWindow                 = 0x08000000
+	keyWOW6464Key                  = 0x0100
+	keyWOW6432Key                  = 0x0200
+	processTerminate               = 0x0001
+	processQueryLimitedInformation = 0x1000
+	errorNoMoreItems               = 259
+	errorAlreadyExists             = 183
+	mbOK                           = 0x00000000
+	mbIconError                    = 0x00000010
+	mbSystemModal                  = 0x00001000
+	wmClose                        = 0x0010
+)
+
+var (
+	modKernel32                     = syscall.NewLazyDLL("kernel32.dll")
+	modAdvapi32                     = syscall.NewLazyDLL("advapi32.dll")
+	modUser32                       = syscall.NewLazyDLL("user32.dll")
+	procGetConsoleWindow            = modKernel32.NewProc("GetConsoleWindow")
+	procCreateMutexW                = modKernel32.NewProc("CreateMutexW")
+	procQueryFullProcessImageNameW  = modKernel32.NewProc("QueryFullProcessImageNameW")
+	procExpandEnvironmentStringsW   = modKernel32.NewProc("ExpandEnvironmentStringsW")
+	procRegEnumKeyExW               = modAdvapi32.NewProc("RegEnumKeyExW")
+	procMessageBoxW                 = modUser32.NewProc("MessageBoxW")
+	procEnumWindows                 = modUser32.NewProc("EnumWindows")
+	procGetWindowThreadProcessId    = modUser32.NewProc("GetWindowThreadProcessId")
+	procPostMessageW                = modUser32.NewProc("PostMessageW")
+	procIsWindowVisible             = modUser32.NewProc("IsWindowVisible")
+	procSetForegroundWindow         = modUser32.NewProc("SetForegroundWindow")
+	procShowWindow                  = modUser32.NewProc("ShowWindow")
+)
+
+var windowsBiliExeNames = []string{
+	"哔哩哔哩.exe",
+	"bilibili.exe",
+	"Bilibili.exe",
+}
+
+func hideCmdWindow(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+}
+
+// HasConsole reports whether the current Windows process is attached to a console window.
+func HasConsole() bool {
+	hwnd, _, _ := procGetConsoleWindow.Call()
+	return hwnd != 0
+}
+
+// ShowErrorDialog displays a native Windows message box when running without a console.
+func ShowErrorDialog(title, message string) {
+	if HasConsole() {
+		return
+	}
+	tPtr, err := syscall.UTF16PtrFromString(title)
+	if err != nil {
+		return
+	}
+	mPtr, err := syscall.UTF16PtrFromString(message)
+	if err != nil {
+		return
+	}
+	_, _, _ = procMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(mPtr)),
+		uintptr(unsafe.Pointer(tPtr)),
+		uintptr(mbOK|mbIconError|mbSystemModal),
+	)
+}
+
+// AcquireSingleInstance creates a per-port named mutex to avoid duplicate host daemons.
+// Returns (releaseFunc, alreadyRunning).
+func AcquireSingleInstance(port int) (func(), bool) {
+	name := fmt.Sprintf("Local\\BiliDesktopEnhancer_Host_%d", port)
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return func() {}, false
+	}
+	h, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
+	if h == 0 {
+		return func() {}, false
+	}
+	already := lastErr == syscall.Errno(errorAlreadyExists)
+	handle := syscall.Handle(h)
+	return func() {
+		_ = syscall.CloseHandle(handle)
+	}, already
+}
+
+// FocusRunningBiliWindow attempts to restore and bring an existing Bilibili window to the foreground.
+func FocusRunningBiliWindow(extraExeNames ...string) {
+	pids := findWindowsBiliPIDs(extraExeNames...)
+	if len(pids) == 0 {
+		return
+	}
+	pidSet := make(map[uint32]bool, len(pids))
+	for _, pid := range pids {
+		pidSet[pid] = true
+	}
+	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+		var wpid uint32
+		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
+		if !pidSet[wpid] {
+			return 1
+		}
+		vis, _, _ := procIsWindowVisible.Call(hwnd)
+		if vis == 0 {
+			return 1
+		}
+		const swRestore = 9
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+		_, _, _ = procSetForegroundWindow.Call(hwnd)
+		return 0
+	})
+	_, _, _ = procEnumWindows.Call(cb, 0)
+}
+
+func isUninstallerName(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "uninst") || strings.Contains(name, "卸载")
+}
+
+func findBiliExeInDir(dir string) string {
+	dir = strings.TrimSpace(strings.Trim(dir, `"`))
+	if dir == "" {
+		return ""
+	}
+	for _, exe := range windowsBiliExeNames {
+		cand := filepath.Join(dir, exe)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func resolveCandidatePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip icon index suffix like ",0"
+	if idx := strings.LastIndex(s, ","); idx > 0 {
+		suffix := strings.TrimSpace(s[idx+1:])
+		isDigits := suffix != ""
+		for _, r := range suffix {
+			if (r < '0' || r > '9') && r != '-' {
+				isDigits = false
+				break
+			}
+		}
+		if isDigits {
+			s = strings.TrimSpace(s[:idx])
+		}
+	}
+
+	// Extract executable/path from quoted or command-line strings like `"D:\...\app.exe" --flag`
+	if strings.HasPrefix(s, `"`) {
+		if end := strings.Index(s[1:], `"`); end >= 0 {
+			s = s[1 : 1+end]
+		} else {
+			s = strings.Trim(s, `"`)
+		}
+	} else {
+		lower := strings.ToLower(s)
+		for _, ext := range []string{".exe", ".ico"} {
+			if pos := strings.Index(lower, ext); pos > 0 {
+				s = s[:pos+len(ext)]
+				break
+			}
+		}
+	}
+
+	s = strings.TrimSpace(expandWindowsEnv(s))
+	if s == "" {
+		return ""
+	}
+
+	if info, err := os.Stat(s); err == nil {
+		if info.IsDir() {
+			return findBiliExeInDir(s)
+		}
+		base := filepath.Base(s)
+		if strings.EqualFold(filepath.Ext(base), ".exe") && !isUninstallerName(base) {
+			for _, known := range windowsBiliExeNames {
+				if strings.EqualFold(base, known) {
+					return s
+				}
+			}
+		}
+		if hit := findBiliExeInDir(filepath.Dir(s)); hit != "" {
+			return hit
+		}
+	} else {
+		if hit := findBiliExeInDir(filepath.Dir(s)); hit != "" {
+			return hit
+		}
+	}
+	return ""
+}
+
+func expandWindowsEnv(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	src, err := syscall.UTF16PtrFromString(s)
+	if err != nil {
+		return s
+	}
+	n, _, _ := procExpandEnvironmentStringsW.Call(uintptr(unsafe.Pointer(src)), 0, 0)
+	if n == 0 || n > 32768 {
+		return s
+	}
+	buf := make([]uint16, n)
+	r, _, _ := procExpandEnvironmentStringsW.Call(uintptr(unsafe.Pointer(src)), uintptr(unsafe.Pointer(&buf[0])), n)
+	if r == 0 {
+		return s
+	}
+	return syscall.UTF16ToString(buf)
+}
+
+func regReadString(root syscall.Handle, subKey, valueName string, access uint32) (string, bool) {
+	subPtr, err := syscall.UTF16PtrFromString(subKey)
+	if err != nil {
+		return "", false
+	}
+	var h syscall.Handle
+	if err := syscall.RegOpenKeyEx(root, subPtr, 0, access, &h); err != nil {
+		return "", false
+	}
+	defer syscall.RegCloseKey(h)
+	return regReadStringFromHandle(h, valueName)
+}
+
+func regReadStringFromHandle(h syscall.Handle, valueName string) (string, bool) {
+	var valPtr *uint16
+	if valueName != "" {
+		var err error
+		valPtr, err = syscall.UTF16PtrFromString(valueName)
+		if err != nil {
+			return "", false
+		}
+	}
+	var typ uint32
+	var size uint32
+	if err := syscall.RegQueryValueEx(h, valPtr, nil, &typ, nil, &size); err != nil || size == 0 {
+		return "", false
+	}
+	if typ != syscall.REG_SZ && typ != syscall.REG_EXPAND_SZ {
+		return "", false
+	}
+	buf := make([]uint16, (size+1)/2)
+	if err := syscall.RegQueryValueEx(h, valPtr, nil, &typ, (*byte)(unsafe.Pointer(&buf[0])), &size); err != nil {
+		return "", false
+	}
+	val := syscall.UTF16ToString(buf)
+	if typ == syscall.REG_EXPAND_SZ {
+		val = expandWindowsEnv(val)
+	}
+	return val, true
+}
+
+func regEnumSubKeys(h syscall.Handle) []string {
+	var keys []string
+	buf := make([]uint16, 256)
+	for idx := uint32(0); ; idx++ {
+		nameLen := uint32(len(buf))
+		r1, _, _ := procRegEnumKeyExW.Call(
+			uintptr(h),
+			uintptr(idx),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&nameLen)),
+			0, 0, 0, 0,
+		)
+		if r1 == errorNoMoreItems {
+			break
+		}
+		if r1 != 0 {
+			break
+		}
+		keys = append(keys, syscall.UTF16ToString(buf[:nameLen]))
+	}
+	return keys
+}
+
+func isBiliUninstallEntry(subKeyName, displayName, publisher, installLoc, displayIcon, uninstallStr string) bool {
+	joined := strings.ToLower(subKeyName + " " + displayName + " " + publisher + " " + installLoc + " " + displayIcon + " " + uninstallStr)
+	return strings.Contains(joined, "bilibili") || strings.Contains(subKeyName+displayName+publisher+uninstallStr, "哔哩哔哩")
+}
+
+func searchUninstallKey(root syscall.Handle, access uint32) string {
+	const uninstallBase = `Software\Microsoft\Windows\CurrentVersion\Uninstall`
+
+	// Fast path: official installer writes Uninstall\BiliBili
+	for _, fastName := range []string{"BiliBili", "bilibili", "哔哩哔哩"} {
+		full := uninstallBase + `\` + fastName
+		subPtr, err := syscall.UTF16PtrFromString(full)
+		if err != nil {
+			continue
+		}
+		var h syscall.Handle
+		if syscall.RegOpenKeyEx(root, subPtr, 0, access, &h) == nil {
+			for _, field := range []string{"InstallLocation", "DisplayIcon", "UninstallString", "QuietUninstallString"} {
+				if v, ok := regReadStringFromHandle(h, field); ok {
+					if hit := resolveCandidatePath(v); hit != "" {
+						_ = syscall.RegCloseKey(h)
+						return hit
+					}
+				}
+			}
+			_ = syscall.RegCloseKey(h)
+		}
+	}
+
+	basePtr, err := syscall.UTF16PtrFromString(uninstallBase)
+	if err != nil {
+		return ""
+	}
+	var baseHandle syscall.Handle
+	if err := syscall.RegOpenKeyEx(root, basePtr, 0, access, &baseHandle); err != nil {
+		return ""
+	}
+	defer syscall.RegCloseKey(baseHandle)
+
+	for _, name := range regEnumSubKeys(baseHandle) {
+		subPtr, err := syscall.UTF16PtrFromString(name)
+		if err != nil {
+			continue
+		}
+		var subHandle syscall.Handle
+		if syscall.RegOpenKeyEx(baseHandle, subPtr, 0, access, &subHandle) != nil {
+			continue
+		}
+		displayName, _ := regReadStringFromHandle(subHandle, "DisplayName")
+		publisher, _ := regReadStringFromHandle(subHandle, "Publisher")
+		installLoc, _ := regReadStringFromHandle(subHandle, "InstallLocation")
+		displayIcon, _ := regReadStringFromHandle(subHandle, "DisplayIcon")
+		uninstallStr, _ := regReadStringFromHandle(subHandle, "UninstallString")
+		quietUninstall, _ := regReadStringFromHandle(subHandle, "QuietUninstallString")
+		_ = syscall.RegCloseKey(subHandle)
+
+		if !isBiliUninstallEntry(name, displayName, publisher, installLoc, displayIcon, uninstallStr) {
+			continue
+		}
+		for _, cand := range []string{installLoc, displayIcon, uninstallStr, quietUninstall} {
+			if hit := resolveCandidatePath(cand); hit != "" {
+				return hit
+			}
+		}
+	}
+	return ""
+}
+
+func detectRunningWindowsBiliPath() string {
+	for _, pid := range findWindowsBiliPIDs() {
+		h, err := syscall.OpenProcess(processQueryLimitedInformation, false, pid)
+		if err != nil {
+			continue
+		}
+		buf := make([]uint16, 1024)
+		size := uint32(len(buf))
+		r1, _, _ := procQueryFullProcessImageNameW.Call(
+			uintptr(h),
+			0,
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)),
+		)
+		_ = syscall.CloseHandle(h)
+		if r1 != 0 && size > 0 {
+			p := syscall.UTF16ToString(buf[:size])
+			if fileExists(p) && !isUninstallerName(filepath.Base(p)) {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func detectWindowsBiliPath() string {
+	// 1. Common default directories
+	dirs := []string{
+		filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "bilibili"),
+		filepath.Join(os.Getenv("LOCALAPPDATA"), "bilibili"),
+		filepath.Join(os.Getenv("PROGRAMFILES"), "bilibili"),
+		filepath.Join(os.Getenv("PROGRAMFILES(X86)"), "bilibili"),
+	}
+	for _, dir := range dirs {
+		if hit := findBiliExeInDir(dir); hit != "" {
+			return hit
+		}
+	}
+
+	// 2. Native Win32 Registry lookup (Uninstall keys across 64-bit & 32-bit views, HKLM & HKCU)
+	type regTarget struct {
+		root   syscall.Handle
+		access uint32
+	}
+	targets := []regTarget{
+		{syscall.HKEY_LOCAL_MACHINE, syscall.KEY_READ | keyWOW6464Key},
+		{syscall.HKEY_LOCAL_MACHINE, syscall.KEY_READ | keyWOW6432Key},
+		{syscall.HKEY_CURRENT_USER, syscall.KEY_READ | keyWOW6464Key},
+		{syscall.HKEY_CURRENT_USER, syscall.KEY_READ | keyWOW6432Key},
+	}
+	for _, t := range targets {
+		if hit := searchUninstallKey(t.root, t.access); hit != "" {
+			return hit
+		}
+	}
+
+	// 3. App Paths & bilibili:// protocol handler
+	for _, root := range []syscall.Handle{syscall.HKEY_CURRENT_USER, syscall.HKEY_LOCAL_MACHINE} {
+		for _, exe := range windowsBiliExeNames {
+			if v, ok := regReadString(root, `Software\Microsoft\Windows\CurrentVersion\App Paths\`+exe, "", syscall.KEY_READ); ok {
+				if hit := resolveCandidatePath(v); hit != "" {
+					return hit
+				}
+			}
+		}
+		if v, ok := regReadString(root, `Software\Classes\bilibili\shell\open\command`, "", syscall.KEY_READ); ok {
+			if hit := resolveCandidatePath(v); hit != "" {
+				return hit
+			}
+		}
+	}
+	if v, ok := regReadString(syscall.HKEY_CLASSES_ROOT, `bilibili\shell\open\command`, "", syscall.KEY_READ); ok {
+		if hit := resolveCandidatePath(v); hit != "" {
+			return hit
+		}
+	}
+
+	// 4. Fallback: query currently running Bilibili process path (covers portable installs)
+	if hit := detectRunningWindowsBiliPath(); hit != "" {
+		return hit
+	}
+
+	return ""
+}
+
+func matchBiliExeName(name string, extraExeNames ...string) bool {
+	if name == "" || isUninstallerName(name) {
+		return false
+	}
+	for _, known := range windowsBiliExeNames {
+		if strings.EqualFold(name, known) {
+			return true
+		}
+	}
+	for _, extra := range extraExeNames {
+		if extra != "" && strings.EqualFold(name, filepath.Base(extra)) {
+			return true
+		}
+	}
+	return false
+}
+
+func findWindowsBiliPIDs(extraExeNames ...string) []uint32 {
+	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer syscall.CloseHandle(snap)
+
+	selfPID := uint32(os.Getpid())
+	var entry syscall.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := syscall.Process32First(snap, &entry); err != nil {
+		return nil
+	}
+
+	var pids []uint32
+	for {
+		if entry.ProcessID != selfPID {
+			exeName := syscall.UTF16ToString(entry.ExeFile[:])
+			if matchBiliExeName(exeName, extraExeNames...) {
+				pids = append(pids, entry.ProcessID)
+			}
+		}
+		if err := syscall.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	return pids
+}
+
+func isWindowsBiliRunning(extraExeNames ...string) bool {
+	return len(findWindowsBiliPIDs(extraExeNames...)) > 0
+}
+
+func postCloseToPIDs(pids []uint32) {
+	pidSet := make(map[uint32]bool, len(pids))
+	for _, pid := range pids {
+		pidSet[pid] = true
+	}
+	cb := syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+		var wpid uint32
+		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
+		if pidSet[wpid] {
+			_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		}
+		return 1
+	})
+	_, _, _ = procEnumWindows.Call(cb, 0)
+}
+
+func quitWindowsBili(extraExeNames ...string) {
+	pids := findWindowsBiliPIDs(extraExeNames...)
+	if len(pids) == 0 {
+		return
+	}
+	// First request graceful shutdown via WM_CLOSE
+	postCloseToPIDs(pids)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !isWindowsBiliRunning(extraExeNames...) {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	// Force terminate remaining renderer/main processes
+	for _, pid := range findWindowsBiliPIDs(extraExeNames...) {
+		h, err := syscall.OpenProcess(processTerminate, false, pid)
+		if err != nil {
+			continue
+		}
+		_ = syscall.TerminateProcess(h, 0)
+		_ = syscall.CloseHandle(h)
+	}
+
+	// Wait up to 4s until all processes exit and release single-instance locks
+	waitDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if !isWindowsBiliRunning(extraExeNames...) {
+			time.Sleep(300 * time.Millisecond)
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func windowsDesktopDir() string {
+	if v, ok := regReadString(
+		syscall.HKEY_CURRENT_USER,
+		`Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders`,
+		"Desktop",
+		syscall.KEY_READ,
+	); ok {
+		v = strings.TrimSpace(expandWindowsEnv(v))
+		if v != "" && fileExists(v) {
+			return v
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Desktop")
+}
+
+func encodePowerShellUTF16Base64(script string) string {
+	u16 := utf16.Encode([]rune(script))
+	buf := make([]byte, len(u16)*2)
+	for i, c := range u16 {
+		binary.LittleEndian.PutUint16(buf[i*2:], c)
+	}
+	return base64.StdEncoding.EncodeToString(buf)
+}

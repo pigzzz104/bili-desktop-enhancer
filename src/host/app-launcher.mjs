@@ -10,8 +10,103 @@ const LAUNCHER_ENTRY = path.join(PROJECT_ROOT, 'launcher.mjs');
 const MARKER_FILENAME = '.bde-launcher.json';
 const DEFAULT_LAUNCHER_NAME = '哔哩哔哩 (增强)';
 
+const WIN_BILI_EXE_NAMES = ['哔哩哔哩.exe', 'bilibili.exe', 'Bilibili.exe'];
+let cachedWinBiliPath = null;
+
+function encodePowerShellUTF16Base64(script) {
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+function runHiddenPowerShell(script) {
+  const encoded = encodePowerShellUTF16Base64(
+    `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n${script}`
+  );
+  return execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+    { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+  ).trim();
+}
+
+function findWinBiliInDir(dir) {
+  if (!dir) return '';
+  for (const name of WIN_BILI_EXE_NAMES) {
+    const p = path.join(dir, name);
+    if (fs.existsSync(p)) return p;
+  }
+  return '';
+}
+
+function detectWindowsBiliPath() {
+  if (cachedWinBiliPath && fs.existsSync(cachedWinBiliPath)) return cachedWinBiliPath;
+
+  const dirs = [
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'bilibili'),
+    path.join(process.env.LOCALAPPDATA || '', 'bilibili'),
+    path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'bilibili'),
+    path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'bilibili'),
+  ];
+  for (const d of dirs) {
+    const hit = findWinBiliInDir(d);
+    if (hit) {
+      cachedWinBiliPath = hit;
+      return hit;
+    }
+  }
+
+  try {
+    const ps = `
+$exeNames = @('哔哩哔哩.exe', 'bilibili.exe', 'Bilibili.exe')
+function Find-InDir($d) {
+  if (-not $d) { return $null }
+  $d = $d.Trim().Trim('"')
+  if (Test-Path -LiteralPath $d -PathType Leaf) { $d = Split-Path -Parent $d }
+  if (-not (Test-Path -LiteralPath $d -PathType Container)) { return $null }
+  foreach ($n in $exeNames) {
+    $c = Join-Path $d $n
+    if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+  }
+  return $null
+}
+$regRoots = @(
+  'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
+)
+foreach ($r in $regRoots) {
+  Get-ItemProperty $r -ErrorAction SilentlyContinue | Where-Object {
+    ($_.PSChildName -match 'bili|哔哩') -or ($_.DisplayName -match 'bili|哔哩') -or ($_.UninstallString -match 'bili|哔哩')
+  } | ForEach-Object {
+    foreach ($raw in @($_.InstallLocation, $_.DisplayIcon, $_.UninstallString, $_.QuietUninstallString)) {
+      if (-not $raw) { continue }
+      $s = ($raw -replace ',\\s*-?\\d+$', '').Trim()
+      if ($s.StartsWith('"')) { $s = ($s -split '"')[1] }
+      $hit = Find-InDir $s
+      if ($hit) { Write-Output $hit; exit 0 }
+    }
+  }
+}
+Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(哔哩哔哩|bilibili)$' } | ForEach-Object {
+  if ($_.Path -and (Test-Path -LiteralPath $_.Path -PathType Leaf)) { Write-Output $_.Path; exit 0 }
+}
+`;
+    const found = runHiddenPowerShell(ps).split(/\r?\n/).find((l) => l && fs.existsSync(l));
+    if (found) {
+      cachedWinBiliPath = found;
+      return found;
+    }
+  } catch {}
+  return '';
+}
+
 export function detectOriginalBiliPath(customPath = '') {
-  if (customPath && fs.existsSync(customPath)) return customPath;
+  if (customPath && fs.existsSync(customPath)) {
+    if (process.platform === 'win32' && fs.statSync(customPath).isDirectory()) {
+      const hit = findWinBiliInDir(customPath);
+      if (hit) return hit;
+    }
+    return customPath;
+  }
 
   if (process.platform === 'darwin') {
     const apps = [
@@ -23,27 +118,7 @@ export function detectOriginalBiliPath(customPath = '') {
   }
 
   if (process.platform === 'win32') {
-    const candidates = [
-      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'bilibili', 'bilibili.exe'),
-      path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'bilibili', 'bilibili.exe'),
-      path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'bilibili', 'bilibili.exe'),
-    ];
-    const hit = candidates.find((p) => p && fs.existsSync(p));
-    if (hit) return hit;
-
-    const regKeys = [
-      'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-      'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-      'HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-    ];
-    for (const key of regKeys) {
-      try {
-        const out = execSync(`reg query "${key}" /s /f "bilibili.exe" 2>nul`, { encoding: 'utf8' });
-        const m = out.match(/([A-Za-z]:\\[^\r\n"]*bilibili\.exe)/i);
-        if (m && fs.existsSync(m[1])) return m[1];
-      } catch {}
-    }
-    return '';
+    return detectWindowsBiliPath();
   }
 
   return ['/usr/bin/bilibili', '/opt/bilibili/bilibili'].find((p) => fs.existsSync(p)) || '';
@@ -307,7 +382,7 @@ function createWindowsShortcutLauncher({ appName = DEFAULT_LAUNCHER_NAME, port =
   const safeName = sanitizeAppName(appName);
   const origExe = detectOriginalBiliPath();
   if (!origExe) {
-    throw new Error('未找到哔哩哔哩客户端 bilibili.exe');
+    throw new Error('未找到哔哩哔哩客户端可执行文件（哔哩哔哩.exe / bilibili.exe）');
   }
 
   const configDir = path.join(os.homedir(), '.bili-desktop-enhancer');
@@ -317,7 +392,13 @@ function createWindowsShortcutLauncher({ appName = DEFAULT_LAUNCHER_NAME, port =
   const vbsContent = `Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run """${process.execPath}"" ""${LAUNCHER_ENTRY}"" --restart --port ${Number(port)}", 0, False\r\n`;
   fs.writeFileSync(vbsPath, vbsContent, 'utf8');
 
-  const lnkPath = path.join(os.homedir(), 'Desktop', `${safeName}.lnk`);
+  let desktopDir = path.join(os.homedir(), 'Desktop');
+  try {
+    const detected = runHiddenPowerShell("[Environment]::GetFolderPath('Desktop')");
+    if (detected && fs.existsSync(detected)) desktopDir = detected;
+  } catch {}
+
+  const lnkPath = path.join(desktopDir, `${safeName}.lnk`);
   const psScript = `
 $ws = New-Object -ComObject WScript.Shell
 $s = $ws.CreateShortcut('${lnkPath.replace(/'/g, "''")}')
@@ -328,9 +409,7 @@ $s.IconLocation = '${origExe.replace(/'/g, "''")},0'
 $s.Description = '哔哩哔哩客户端增强启动器 (CDP ${Number(port)})'
 $s.Save()
 `;
-  execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript], {
-    stdio: 'pipe',
-  });
+  runHiddenPowerShell(psScript);
 
   const meta = {
     managedBy: 'bili-desktop-enhancer',
