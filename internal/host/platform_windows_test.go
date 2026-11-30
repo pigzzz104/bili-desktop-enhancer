@@ -88,9 +88,8 @@ func TestMatchBiliExeName(t *testing.T) {
 	}
 }
 
-func TestEncodePowerShellUTF16Base64(t *testing.T) {
-	encoded := encodePowerShellUTF16Base64("哔哩哔哩")
-	if encoded == "" {
-		t.Fatal("expected non-empty base64")
+func TestComGUIDSizes(t *testing.T) {
+	if len(clsidShellLink) != 16 || len(iidIShellLinkW) != 16 || len(iidPersistFile) != 16 {
+		t.Fatal("invalid COM GUID length")
 	}
 }

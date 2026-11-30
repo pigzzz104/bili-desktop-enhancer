@@ -124,8 +124,12 @@ ln -s /Applications "$STAGE_DIR/Applications"
 hdiutil create -volname "Bili Enhancer ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$OUT_DIR/Bili-Enhancer-macos-universal.dmg" >/dev/null
 rm -rf "$STAGE_DIR"
 
-# 5. 编译 Windows x64 静默可执行文件
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H=windowsgui" -o "$OUT_DIR/Bili-Enhancer-windows-amd64.exe" .
+# 5. 生成标准 Windows PE 资源（图标 / 版本信息 / asInvoker Manifest）并编译 Windows x64（保留符号以降低 Defender 误报）
+trap 'rm -f rsrc_windows_amd64.syso' EXIT
+python3 scripts/gen-win-syso.py --version "${VERSION#v}" --output rsrc_windows_amd64.syso
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui" -o "$OUT_DIR/Bili-Enhancer-windows-amd64.exe" .
+rm -f rsrc_windows_amd64.syso
+python3 scripts/gen-win-syso.py --verify-pe "$OUT_DIR/Bili-Enhancer-windows-amd64.exe"
 
 (cd "$OUT_DIR" && shasum -a 256 Bili-Enhancer-* > SHA256SUMS.txt)
 ls -lh "$OUT_DIR"

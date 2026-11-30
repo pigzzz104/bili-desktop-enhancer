@@ -254,12 +254,29 @@ func installStableSelfBinary() (string, error) {
 	if resolved, err := filepath.EvalSymlinks(selfPath); err == nil {
 		selfPath = resolved
 	}
-	home, _ := os.UserHomeDir()
-	binName := "bili-enhancer"
 	if runtime.GOOS == "windows" {
-		binName = "bili-enhancer.exe"
+		// On Windows, point shortcuts directly to the current binary unless launched from Temp,
+		// avoiding unnecessary self-copy into hidden dot-directories.
+		tmpDir := strings.ToLower(filepath.Clean(os.TempDir()))
+		cleanSelf := strings.ToLower(filepath.Clean(selfPath))
+		if tmpDir == "" || !strings.HasPrefix(cleanSelf, tmpDir) {
+			return selfPath, nil
+		}
+		localAppData := os.Getenv("LOCALAPPDATA")
+		if localAppData == "" {
+			return selfPath, nil
+		}
+		dst := filepath.Join(localAppData, "BiliDesktopEnhancer", "Bili-Enhancer-windows-amd64.exe")
+		if strings.EqualFold(filepath.Clean(selfPath), filepath.Clean(dst)) {
+			return dst, nil
+		}
+		if err := copyFile(selfPath, dst, 0o755); err != nil {
+			return selfPath, nil
+		}
+		return dst, nil
 	}
-	dst := filepath.Join(home, ".bili-desktop-enhancer", "bin", binName)
+	home, _ := os.UserHomeDir()
+	dst := filepath.Join(home, ".bili-desktop-enhancer", "bin", "bili-enhancer")
 	if filepath.Clean(selfPath) == filepath.Clean(dst) {
 		return dst, nil
 	}
@@ -500,22 +517,10 @@ func createWindowsShortcut(appName string, port int) (map[string]any, error) {
 	home, _ := os.UserHomeDir()
 	lnkPath := filepath.Join(windowsDesktopDir(), safeName+".lnk")
 
-	psQuote := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-	ps := fmt.Sprintf(`
-$ws = New-Object -ComObject WScript.Shell
-$s = $ws.CreateShortcut('%s')
-$s.TargetPath = '%s'
-$s.Arguments = '-restart -port %d -inspect-port %d'
-$s.WorkingDirectory = '%s'
-$s.IconLocation = '%s,0'
-$s.Save()
-`, psQuote(lnkPath), psQuote(selfBin), port, port+7, psQuote(filepath.Dir(selfBin)), psQuote(origExe))
-
-	encoded := encodePowerShellUTF16Base64(ps)
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", encoded)
-	hideCmdWindow(cmd)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("创建快捷方式失败: %s", strings.TrimSpace(string(out)))
+	args := fmt.Sprintf("-restart -port %d -inspect-port %d", port, port+7)
+	desc := fmt.Sprintf("Bili Desktop Enhancer (CDP %d)", port)
+	if err := createWindowsShortcutFile(lnkPath, selfBin, args, filepath.Dir(selfBin), origExe, desc); err != nil {
+		return nil, fmt.Errorf("创建快捷方式失败: %v", err)
 	}
 
 	meta := LauncherMeta{

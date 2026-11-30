@@ -3,12 +3,10 @@
 package host
 
 import (
+	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 )
-
-func hideCmdWindow(_ *exec.Cmd) {}
 
 func HasConsole() bool {
 	return true
@@ -43,6 +41,6 @@ func windowsDesktopDir() string {
 	return filepath.Join(home, "Desktop")
 }
 
-func encodePowerShellUTF16Base64(_ string) string {
-	return ""
+func createWindowsShortcutFile(_, _, _, _, _, _ string) error {
+	return errors.New("windows shortcut creation is only supported on windows")
 }

@@ -3,12 +3,10 @@
 package host
 
 import (
-	"encoding/base64"
-	"encoding/binary"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -17,7 +15,6 @@ import (
 )
 
 const (
-	createNoWindow                 = 0x08000000
 	keyWOW6464Key                  = 0x0100
 	keyWOW6432Key                  = 0x0200
 	processTerminate               = 0x0001
@@ -33,6 +30,9 @@ const (
 	ofnFileMustExist               = 0x00001000
 	ofnPathMustExist               = 0x00000800
 	ofnNoChangeDir                 = 0x00000008
+	coinitApartmentThreaded        = 0x00000002
+	clsctxInprocServer             = 0x00000001
+	rpcEChangedMode                = 0x80010106
 )
 
 var (
@@ -40,6 +40,7 @@ var (
 	modAdvapi32                    = syscall.NewLazyDLL("advapi32.dll")
 	modUser32                      = syscall.NewLazyDLL("user32.dll")
 	modComdlg32                    = syscall.NewLazyDLL("comdlg32.dll")
+	modOle32                       = syscall.NewLazyDLL("ole32.dll")
 	procGetConsoleWindow           = modKernel32.NewProc("GetConsoleWindow")
 	procCreateMutexW               = modKernel32.NewProc("CreateMutexW")
 	procQueryFullProcessImageNameW = modKernel32.NewProc("QueryFullProcessImageNameW")
@@ -56,6 +57,9 @@ var (
 	procSetForegroundWindow        = modUser32.NewProc("SetForegroundWindow")
 	procShowWindow                 = modUser32.NewProc("ShowWindow")
 	procGetOpenFileNameW           = modComdlg32.NewProc("GetOpenFileNameW")
+	procCoInitializeEx             = modOle32.NewProc("CoInitializeEx")
+	procCoUninitialize             = modOle32.NewProc("CoUninitialize")
+	procCoCreateInstance           = modOle32.NewProc("CoCreateInstance")
 )
 
 type openFileNameW struct {
@@ -88,16 +92,6 @@ var windowsBiliExeNames = []string{
 	"哔哩哔哩.exe",
 	"bilibili.exe",
 	"Bilibili.exe",
-}
-
-func hideCmdWindow(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: createNoWindow,
-	}
 }
 
 // HasConsole reports whether the current Windows process is attached to a console window.
@@ -576,25 +570,11 @@ func detectFromWindowsShortcuts() string {
 			return nil
 		})
 	}
-	if len(lnks) == 0 {
-		return ""
-	}
-	psQuote := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-	var sb strings.Builder
-	sb.WriteString("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n")
-	sb.WriteString("$ws = New-Object -ComObject WScript.Shell\n")
 	for _, lnk := range lnks {
-		sb.WriteString(fmt.Sprintf("try { $t = $ws.CreateShortcut('%s').TargetPath; if ($t) { Write-Output $t } } catch {}\n", psQuote(lnk)))
-	}
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellUTF16Base64(sb.String()))
-	hideCmdWindow(cmd)
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if hit := resolveCandidatePath(line); hit != "" {
-			return hit
+		if target := ParseLnkTarget(lnk); target != "" {
+			if hit := resolveCandidatePath(target); hit != "" {
+				return hit
+			}
 		}
 	}
 	return ""
@@ -824,11 +804,116 @@ func windowsDesktopDir() string {
 	return filepath.Join(home, "Desktop")
 }
 
-func encodePowerShellUTF16Base64(script string) string {
-	u16 := utf16.Encode([]rune(script))
-	buf := make([]byte, len(u16)*2)
-	for i, c := range u16 {
-		binary.LittleEndian.PutUint16(buf[i*2:], c)
+var (
+	clsidShellLink = [16]byte{0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+	iidIShellLinkW = [16]byte{0xF9, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+	iidPersistFile = [16]byte{0x0B, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+)
+
+type comVTable struct {
+	methods [24]uintptr
+}
+
+type comObject struct {
+	vtbl *comVTable
+}
+
+func comRelease(obj *comObject) {
+	if obj != nil && obj.vtbl != nil {
+		_, _, _ = syscall.SyscallN(obj.vtbl.methods[2], uintptr(unsafe.Pointer(obj)))
 	}
-	return base64.StdEncoding.EncodeToString(buf)
+}
+
+func isHRFailure(hr uintptr) bool {
+	return int32(uint32(hr)) < 0
+}
+
+// createWindowsShortcutFile creates a .lnk file directly via standard Win32 COM
+// IShellLinkW + IPersistFile without invoking PowerShell or WScript.
+func createWindowsShortcutFile(lnkPath, targetPath, args, workDir, iconPath, desc string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
+	if !isHRFailure(hr) {
+		defer procCoUninitialize.Call()
+	} else if uint32(hr) != rpcEChangedMode {
+		return fmt.Errorf("CoInitializeEx 失败 (0x%08x)", uint32(hr))
+	}
+
+	var shellLink *comObject
+	hr, _, _ = procCoCreateInstance.Call(
+		uintptr(unsafe.Pointer(&clsidShellLink[0])),
+		0,
+		clsctxInprocServer,
+		uintptr(unsafe.Pointer(&iidIShellLinkW[0])),
+		uintptr(unsafe.Pointer(&shellLink)),
+	)
+	if isHRFailure(hr) || shellLink == nil {
+		return fmt.Errorf("CoCreateInstance(IShellLinkW) 失败 (0x%08x)", uint32(hr))
+	}
+	defer comRelease(shellLink)
+
+	setStr := func(vtableIdx int, s string) error {
+		ptr, err := syscall.UTF16PtrFromString(s)
+		if err != nil {
+			return err
+		}
+		r, _, _ := syscall.SyscallN(shellLink.vtbl.methods[vtableIdx], uintptr(unsafe.Pointer(shellLink)), uintptr(unsafe.Pointer(ptr)))
+		if isHRFailure(r) {
+			return fmt.Errorf("IShellLinkW[%d] 失败 (0x%08x)", vtableIdx, uint32(r))
+		}
+		return nil
+	}
+
+	if err := setStr(20, targetPath); err != nil {
+		return err
+	}
+	if args != "" {
+		if err := setStr(11, args); err != nil {
+			return err
+		}
+	}
+	if workDir != "" {
+		if err := setStr(9, workDir); err != nil {
+			return err
+		}
+	}
+	if desc != "" {
+		if err := setStr(7, desc); err != nil {
+			return err
+		}
+	}
+	if iconPath != "" {
+		iconPtr, err := syscall.UTF16PtrFromString(iconPath)
+		if err != nil {
+			return err
+		}
+		r, _, _ := syscall.SyscallN(shellLink.vtbl.methods[17], uintptr(unsafe.Pointer(shellLink)), uintptr(unsafe.Pointer(iconPtr)), 0)
+		if isHRFailure(r) {
+			return fmt.Errorf("IShellLinkW.SetIconLocation 失败 (0x%08x)", uint32(r))
+		}
+	}
+
+	var persistFile *comObject
+	hr, _, _ = syscall.SyscallN(
+		shellLink.vtbl.methods[0],
+		uintptr(unsafe.Pointer(shellLink)),
+		uintptr(unsafe.Pointer(&iidPersistFile[0])),
+		uintptr(unsafe.Pointer(&persistFile)),
+	)
+	if isHRFailure(hr) || persistFile == nil {
+		return fmt.Errorf("QueryInterface(IPersistFile) 失败 (0x%08x)", uint32(hr))
+	}
+	defer comRelease(persistFile)
+
+	lnkPtr, err := syscall.UTF16PtrFromString(lnkPath)
+	if err != nil {
+		return err
+	}
+	hr, _, _ = syscall.SyscallN(persistFile.vtbl.methods[6], uintptr(unsafe.Pointer(persistFile)), uintptr(unsafe.Pointer(lnkPtr)), 1)
+	if isHRFailure(hr) {
+		return fmt.Errorf("IPersistFile.Save 失败 (0x%08x)", uint32(hr))
+	}
+	return nil
 }

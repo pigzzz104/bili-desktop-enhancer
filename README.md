@@ -15,6 +15,8 @@
 > ```bash
 > xattr -cr "/Applications/哔哩哔哩 (增强).app"
 > ```
+>
+> Windows 未购置商业代码签名证书，首次运行若出现 SmartScreen「Windows 已保护你的电脑」提示，点击 **更多信息 -> 仍要运行** 即可（也可按 `SHA256SUMS.txt` 校验或直接运行源码版）。
 
 ### 方式二：Node.js 源码运行（需 Node >= 22）
 
