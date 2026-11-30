@@ -80,6 +80,7 @@ function createMockBrowserEnv({ href = 'app://./player.html', title = '播放-�
     }
     addEventListener(t, fn) { addListener(this._listeners, t, fn); }
     removeEventListener(t, fn) { removeListener(this._listeners, t, fn); }
+    matches(sel) { return matchesSimpleSelector(this, sel); }
     closest(sel) {
       let cur = this;
       while (cur) {
@@ -352,6 +353,39 @@ async function runTests() {
   assert.equal(playerEnv.video.playbackRate, 1.5);
   console.log('✓ 4. 右箭头与空格键独立高倍速通过');
 
+  const homeCard = mainEnv.sandbox.document.createElement('div');
+  homeCard.className = 'app_home--video-item bili-video-card';
+  const inlineWrap = mainEnv.sandbox.document.createElement('div');
+  inlineWrap.className = 'v-inline-player';
+  const bpxBox = mainEnv.sandbox.document.createElement('div');
+  bpxBox.className = 'bpx-player-container';
+  const previewVideo = mainEnv.sandbox.document.createElement('video');
+  bpxBox.appendChild(previewVideo);
+  inlineWrap.appendChild(bpxBox);
+  homeCard.appendChild(inlineWrap);
+  mainEnv.body.appendChild(homeCard);
+
+  const mainSpeed = mainEnv.sandbox.__BDE__.modules.speed;
+  assert.equal(mainEnv.sandbox.__BDE__.detectScope(), 'main', '主页悬停预览不误切换为 player 作用域');
+  assert.equal(mainSpeed.isHomePreviewVideo(previewVideo), true, '准确识别主页悬停预览视频');
+  mainSpeed.setRate(16, { persist: true });
+  previewVideo.playbackRate = 1;
+  assert.equal(previewVideo.playbackRate, 1, '播放器 16x 时主页悬停预览仍保持默认 1.0x');
+  assert.equal(mainSpeed.getRate(), 16, '预览视频写入不污染播放器倍速');
+
+  mainSpeed.setHomePreviewRate(2.5, { persist: true });
+  assert.equal(previewVideo.playbackRate, 2.5, '自定义主页预览倍速实时生效');
+  assert.equal(mainEnv.sandbox.__BDE__.getConfig().speed.homePreviewRate, 2.5);
+  assert.equal(mainSpeed.getRate(), 16, '修改主页预览倍速不影响播放器倍速');
+
+  previewVideo.playbackRate = 0;
+  assert.equal(previewVideo.playbackRate, 0, '缓冲 stall 时放行 0 倍速');
+  assert.equal(mainSpeed.getRate(), 16, '0 倍速放行不污染播放器倍速');
+
+  mainSpeed.setHomePreviewRate(1.0, { persist: true });
+  assert.equal(previewVideo.playbackRate, 1.0, '主页预览倍速可恢复默认 1.0x');
+  console.log('✓ 5. 主页悬停预览倍速隔离与独立调节通过');
+
   BDE.updateConfig((d) => {
     d.homeFilter.autoFillSlots = true;
     d.homeFilter.removeAds = true;
@@ -388,7 +422,7 @@ async function runTests() {
   const filled = JSON.parse(filledRaw);
   assert.equal(refillCalls, 1, '触发静默补位拉取');
   assert.deepEqual(filled.data.item.map((x) => x.bvid), ['BV1', 'BV2', 'BV3', 'BV4'], '屏蔽2条广告后自动补满4个无重复视频');
-  console.log('✓ 5. 主页过滤自动补位（去重补满 ps 条）通过');
+  console.log('✓ 6. 主页过滤自动补位（去重补满 ps 条）通过');
 
   const mainBDE = mainEnv.sandbox.__BDE__;
   mainEnv.nativeCalls.length = 0;
@@ -470,7 +504,7 @@ async function runTests() {
   assert.equal(mockAutoUpdater.autoInstallOnAppQuit, false);
   mockAutoUpdater.quitAndInstall();
   assert.equal(mockAutoUpdater.calls.includes('install'), false, '主进程 download_no_install 禁止安装');
-  console.log('✓ 6. 客户端自动更新 4 模式（主进程 + 渲染层双层）校验通过');
+  console.log('✓ 7. 客户端自动更新 4 模式（主进程 + 渲染层双层）校验通过');
 
   if (process.platform === 'darwin' && fs.existsSync('/Applications/哔哩哔哩.app')) {
     const testName = '__BDE_SmokeTest_Launcher__';
@@ -483,10 +517,10 @@ async function runTests() {
     } finally {
       removeAppLauncher(created.path);
     }
-    console.log('✓ 7. macOS 外挂 .app（CDP + 主进程 Inspect）验签与移除通过');
+    console.log('✓ 8. macOS 外挂 .app（CDP + 主进程 Inspect）验签与移除通过');
   }
 
-  console.log('\n全部 7 项测试通过。');
+  console.log('\n全部 8 项测试通过。');
 }
 
 runTests().catch((err) => {

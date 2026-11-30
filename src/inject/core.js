@@ -32,7 +32,13 @@
       href.includes('/video/') ||
       href.includes('/bangumi/play/') ||
       title.startsWith('播放-') ||
-      !!document.querySelector('.app_player--header, .bpx-player-container')
+      !!document.querySelector('.app_player--header')
+    ) {
+      return 'player';
+    }
+    if (
+      document.querySelector('.bpx-player-container') &&
+      !document.querySelector('.app_sidebar, .app_home, .app_settings, .v-inline-player, .bili-video-card')
     ) {
       return 'player';
     }
@@ -222,7 +228,7 @@
   }
 
   window.__BDE__ = {
-    version: '1.1.0',
+    version: '1.2.0',
     getConfig: () => stateConfig,
     setConfig: (cfg) => persistConfig(cfg, false),
     updateConfig,

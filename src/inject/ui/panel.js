@@ -464,7 +464,9 @@
   function renderSpeedTab(cfg) {
     const sp = cfg.speed;
     const curRate = BDE.modules.speed?.getRate?.() ?? sp.currentRate ?? 1.0;
+    const previewRate = sp.homePreviewRate ?? 1.0;
     const presets = sp.presets || [1, 1.25, 1.5, 2, 2.5, 3, 4, 6, 8, 12, 16];
+    const previewPresets = [1, 1.5, 2, 3, 4];
 
     return `
       <div>
@@ -533,6 +535,30 @@
                 <span class="cell-sub" style="margin:0">触发延迟 (ms)</span>
                 <input type="number" data-bind-num="speed.spaceHold.holdDelayMs" min="80" max="1000" step="20" value="${sp.spaceHold.holdDelayMs}" style="width:70px" />
               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-label">主页预览倍速</div>
+        <div class="group">
+          <div class="cell-stack">
+            <div class="row" style="justify-content:space-between">
+              <span class="cell-title">鼠标悬停预览倍速</span>
+              <strong style="color:var(--accent);font-variant-numeric:tabular-nums" id="bde-preview-rate-val">${BDE.formatRate(previewRate)}</strong>
+            </div>
+            <div class="row">
+              <input type="range" id="bde-preview-rate-slider" min="0.5" max="16" step="0.1" value="${Math.max(0.5, previewRate)}" />
+              <input type="number" id="bde-preview-rate-input" min="0.25" max="16" step="0.1" value="${previewRate}" style="width:72px" />
+            </div>
+            <div class="chips">
+              ${previewPresets
+                .map(
+                  (r) =>
+                    `<button class="chip ${Math.abs(previewRate - r) < 0.01 ? 'active' : ''}" data-action="set-preview-rate" data-rate="${r}">${r === 1 ? '默认 1x' : `${r}x`}</button>`
+                )
+                .join('')}
             </div>
           </div>
         </div>
@@ -1239,12 +1265,36 @@
     bindHold('#bde-ar-slider', '#bde-ar-input', '#bde-ar-val', 'arrowRight');
     bindHold('#bde-sp-slider', '#bde-sp-input', '#bde-sp-val', 'spaceHold');
 
+    const previewSlider = root.querySelector('#bde-preview-rate-slider');
+    const previewInput = root.querySelector('#bde-preview-rate-input');
+    const previewReadout = root.querySelector('#bde-preview-rate-val');
+    if (previewSlider && previewInput) {
+      const updatePreviewUI = (val, persist) => {
+        const clamped = BDE.modules.speed?.setHomePreviewRate?.(val, { persist }) ?? Math.min(16, Math.max(0.25, Math.round(Number(val) * 100) / 100));
+        if (!isDraggingRange) previewSlider.value = String(Math.max(0.5, clamped));
+        previewInput.value = String(clamped);
+        if (previewReadout) previewReadout.textContent = BDE.formatRate(clamped);
+        root.querySelectorAll('.chip[data-action="set-preview-rate"]').forEach((c) => {
+          c.classList.toggle('active', Math.abs(Number(c.dataset.rate) - clamped) < 0.01);
+        });
+      };
+      previewSlider.addEventListener('input', () => updatePreviewUI(Number(previewSlider.value), false));
+      previewSlider.addEventListener('change', () => {
+        isDraggingRange = false;
+        updatePreviewUI(Number(previewSlider.value), true);
+      });
+      previewInput.addEventListener('change', () => updatePreviewUI(Number(previewInput.value), true));
+    }
+
     root.querySelectorAll('[data-action]').forEach((el) => {
       const act = el.dataset.action;
       const evType = el.tagName === 'INPUT' ? 'change' : 'click';
       el.addEventListener(evType, async () => {
         if (act === 'set-rate') {
           BDE.modules.speed?.setRate?.(Number(el.dataset.rate), { persist: true, showTip: false });
+          render();
+        } else if (act === 'set-preview-rate') {
+          BDE.modules.speed?.setHomePreviewRate?.(Number(el.dataset.rate), { persist: true });
           render();
         } else if (act === 'add-kw') {
           const v = root.querySelector('#bde-kw-input')?.value.trim();

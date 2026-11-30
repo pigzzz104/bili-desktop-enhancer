@@ -411,7 +411,7 @@ func createMacWrapper(appName string, port int, installScope string) (map[string
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.0</string>
+  <string>1.2.0</string>
   <key>LSUIElement</key>
   <true/>
 %s  <key>com.bili.desktop.enhancer.managedWrapper</key>

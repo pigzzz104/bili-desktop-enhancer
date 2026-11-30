@@ -319,7 +319,7 @@ function createMacWrapperLauncher({
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.0</string>
+  <string>1.2.0</string>
   <key>LSUIElement</key>
   <true/>
 ${hasIcon ? '  <key>CFBundleIconFile</key>\n  <string>launcher.icns</string>\n' : ''}  <key>com.bili.desktop.enhancer.managedWrapper</key>

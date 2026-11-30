@@ -1,6 +1,6 @@
 {
   "name": "bili-desktop-enhancer",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "哔哩哔哩 Electron 客户端远程调试增强插件（1-16x无极倍速、右箭头/空格独立高倍速、主页过滤去广告、页面元素自定义增减）",
   "type": "module",
   "main": "launcher.mjs",

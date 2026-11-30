@@ -4,6 +4,16 @@
 
   const MIN_BROWSER_RATE = 0.25;
   const MAX_BROWSER_RATE = 16.0;
+  const HOME_PREVIEW_SELECTOR = [
+    '.v-inline-player',
+    '.v-inline-live-player',
+    '.v-inline-live-player__media',
+    '.v-inline-banner-player',
+    '.bili-video-card',
+    '.bili-live-card',
+    '.app_home--video-item',
+    '.feed-card',
+  ].join(', ');
 
   const rateDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate');
   const defRateDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'defaultPlaybackRate');
@@ -22,14 +32,39 @@
     return Math.round(clamped * 100) / 100;
   }
 
+  function isHomePreviewVideo(video) {
+    if (!video || typeof video.closest !== 'function') return false;
+    if (video.matches?.('.v-inline-live-player__media')) return true;
+    if (video.closest(HOME_PREVIEW_SELECTOR)) return true;
+    if (BDE.detectScope() === 'main' && !video.closest('.app_selected, .app_player')) {
+      return true;
+    }
+    return false;
+  }
+
+  function getPreviewRate() {
+    const cfg = BDE.getConfig().speed;
+    if (!cfg.enabled) return 1.0;
+    const raw = cfg.homePreviewRate;
+    return raw === undefined || raw === null ? 1.0 : clampRate(raw);
+  }
+
   function getAllVideos() {
     const list = [];
     document.querySelectorAll('video, bwp-video').forEach((el) => list.push(el));
     return list;
   }
 
+  function getPlayerVideos() {
+    return getAllVideos().filter((v) => !isHomePreviewVideo(v));
+  }
+
+  function getPreviewVideos() {
+    return getAllVideos().filter((v) => isHomePreviewVideo(v));
+  }
+
   function getActiveVideo() {
-    const videos = getAllVideos();
+    const videos = getPlayerVideos();
     if (!videos.length) return null;
     return (
       videos.find((v) => !v.paused && (v.readyState > 0 || v.videoWidth > 0)) ||
@@ -38,7 +73,7 @@
     );
   }
 
-  function writeNativeRate(video, rate) {
+  function writeNativeRate(video, rate, { isPreview = false } = {}) {
     if (!video) return;
     const cfg = BDE.getConfig().speed;
     internalWrite = true;
@@ -53,7 +88,7 @@
       } else if ('defaultPlaybackRate' in video) {
         video.defaultPlaybackRate = rate;
       }
-      if ('preservesPitch' in video) {
+      if (!isPreview && 'preservesPitch' in video) {
         video.preservesPitch = !!cfg.preservesPitch;
       }
     } catch {} finally {
@@ -74,8 +109,15 @@
         if (!cfg.enabled || internalWrite) {
           return rateDesc.set.call(this, val);
         }
+        const numVal = Number(val);
+        if (numVal === 0) {
+          return rateDesc.set.call(this, 0);
+        }
+        if (isHomePreviewVideo(this)) {
+          return rateDesc.set.call(this, getPreviewRate());
+        }
         if (holdingKey) return;
-        if (managedRate > 4 && Number(val) === 4) {
+        if (managedRate > 4 && numVal === 4) {
           return rateDesc.set.call(this, managedRate);
         }
         const safe = clampRate(val);
@@ -91,7 +133,7 @@
     const cfg = BDE.getConfig().speed;
     const target = clampRate(rate);
     managedRate = target;
-    for (const v of getAllVideos()) {
+    for (const v of getPlayerVideos()) {
       writeNativeRate(v, target);
     }
     syncNativeRateLabel(target);
@@ -108,9 +150,26 @@
     return target;
   }
 
+  function setHomePreviewRate(rate, { persist = true } = {}) {
+    const target = clampRate(rate);
+    for (const v of getPreviewVideos()) {
+      writeNativeRate(v, target, { isPreview: true });
+    }
+    if (persist) {
+      BDE.updateConfig((draft) => {
+        draft.speed.homePreviewRate = target;
+      });
+    }
+    return target;
+  }
+
   function applyCurrentRateToVideo(video) {
     const cfg = BDE.getConfig().speed;
     if (!cfg.enabled || !video) return;
+    if (isHomePreviewVideo(video)) {
+      writeNativeRate(video, getPreviewRate(), { isPreview: true });
+      return;
+    }
     const target = holdingKey
       ? clampRate(cfg[holdingKey]?.rate || managedRate)
       : clampRate(cfg.rememberRate ? managedRate : video.playbackRate || 1.0);
@@ -368,7 +427,7 @@
     const cfg = BDE.getConfig().speed;
     if (!cfg.enabled) return;
     const menu = document.querySelector('.bpx-player-ctrl-playbackrate-menu');
-    if (!menu || menu.querySelector('.bde-native-speed-box')) return;
+    if (!menu || menu.closest?.(HOME_PREVIEW_SELECTOR) || menu.querySelector('.bde-native-speed-box')) return;
 
     menu.style.width = '196px';
     menu.style.padding = '10px';
@@ -471,22 +530,28 @@
   BDE.on('config', (cfg) => {
     if (!cfg.speed.enabled) {
       cancelAllHolds();
+      getPreviewVideos().forEach((v) => writeNativeRate(v, 1.0, { isPreview: true }));
       return;
     }
     const target = clampRate(cfg.speed.currentRate || 1.0);
     if (!holdingKey && Math.abs(target - managedRate) > 0.005) {
       setRate(target, { persist: false, showTip: false });
     } else {
-      getAllVideos().forEach((v) => {
+      getPlayerVideos().forEach((v) => {
         if ('preservesPitch' in v) v.preservesPitch = !!cfg.speed.preservesPitch;
       });
     }
-    syncInjectedMenuValue(holdingKey ? clampRate(cfg[holdingKey]?.rate) : managedRate);
+    const previewTarget = getPreviewRate();
+    getPreviewVideos().forEach((v) => writeNativeRate(v, previewTarget, { isPreview: true }));
+    syncInjectedMenuValue(holdingKey ? clampRate(cfg.speed[holdingKey]?.rate) : managedRate);
   });
 
   BDE.modules.speed = {
     getRate: () => managedRate,
     setRate,
+    getHomePreviewRate: getPreviewRate,
+    setHomePreviewRate,
+    isHomePreviewVideo,
     getActiveVideo,
     isHolding: () => holdingKey,
   };

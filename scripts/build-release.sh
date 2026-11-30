@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-v1.1.0}"
+VERSION="${1:-v1.2.0}"
 OUT_DIR="dist"
 STAGE_DIR="$OUT_DIR/dmg-stage"
 APP_NAME="哔哩哔哩 (增强).app"

@@ -11,6 +11,7 @@ export const DEFAULT_CONFIG = {
   speed: {
     enabled: true,
     currentRate: 1.0,
+    homePreviewRate: 1.0,
     rememberRate: true,
     minRate: 1.0,
     maxRate: 16.0,
